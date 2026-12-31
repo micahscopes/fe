@@ -1,9 +1,10 @@
+use std::contracts::{Constructor, NonPayable}
 use core::contracts::ContractHost
 use core::functional::FnOnce
 use core::meta::{Code, Expr, Generate, Item, Uses, ident_of}
 use core::reflect::Reflect
 use counter::{Count, Counter, State}
-use actor_sol::publication::{Payment, expose, project, reject_value, require}
+use actor_sol::publication::{Mode, expose, project, reject_value, require}
 use std::evm::{Ctx, Evm, RawStorage, storage_at}
 
 // Counter implements six operations. This endpoint deliberately offers only two.
@@ -49,9 +50,9 @@ impl Generate for PublishReads {
         let restricted: Code<Uses> = quote uses { state, owner, ctx }
         let allowed: Code<Expr> = quote { is_owner() }
         let target: Code<Expr> = quote { Counter {} }
-        let get = expose(Count::Get, "Get", "get()", read, Payment::Reject)
-        let zero = expose(Count::Zero, "Zero", "zero()", restricted, Payment::Reject)
-        let ((methods, arms), (handlers, cases)) = project(
+        let get = expose(Count::Get, "Get", "get()", read, Mode::View)
+        let zero = expose(Count::Zero, "Zero", "zero()", restricted, Mode::View)
+        let ((methods, arms), (signature, handlers, cases)) = project(
             Reads,
             wire,
             Counter,
@@ -70,14 +71,15 @@ impl Generate for PublishReads {
                 ${..methods},
             }
 
+            pub type Surface = (Constructor<(), NonPayable>, ${..signature})
             ${handlers}
-            #[contract_init(FunctionReadOnly)]
+            #[contract_init(FunctionReadOnly, Surface)]
             fn install() uses (evm: mut Evm) {
                 initialize()
                 evm.create_contract(dispatch)
             }
 
-            #[contract_runtime(FunctionReadOnly)]
+            #[contract_runtime(FunctionReadOnly, Surface)]
             fn dispatch() uses (evm: mut Evm) {
                 match evm.runtime_selector<
                     std::abi::Sol,

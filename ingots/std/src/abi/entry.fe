@@ -9,6 +9,7 @@ pub enum Mutability {
     NonPayable,
     Payable,
 }
+impl Copy for Mutability {}
 
 /// Only methods with a selector can be declared pure or view.
 /// A payable reader may accept value without writing state.

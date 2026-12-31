@@ -1,9 +1,10 @@
+use std::contracts::{Constructor, Fallback, NonPayable}
 use core::contracts::ContractHost
 use std::evm::Evm
 use core::meta::{Code, Expr, Generate, Item, Uses, ident_of}
 use core::reflect::Reflect
 use counter::{Count, Counter, State}
-use actor_sol::publication::{Payment, expose, project}
+use actor_sol::publication::{Mode, expose, project}
 
 struct Publish {}
 
@@ -13,35 +14,29 @@ impl Generate for Publish {
         let write: Code<Uses> = quote uses { mut state }
         let wire = ident_of("Wire")
         let target: Code<Expr> = quote { Counter {} }
-        let ((methods, arms), (handlers, cases)) = project(
+        let ((methods, arms), (signature, handlers, cases)) = project(
             Count::Family,
             wire,
             Counter,
             target,
             [
-                expose(Count::Add, "Add", "add(uint32)", write, Payment::Accept),
-                expose(Count::Get, "Get", "get()", read, Payment::Accept),
+                expose(Count::Add, "Add", "add(uint32)", write, Mode::Payable),
+                expose(Count::Get, "Get", "get()", read, Mode::Payable),
                 expose(
                     Count::Mix,
                     "Mix",
                     "mix(uint32,uint32,uint32)",
                     write,
-                    Payment::Reject,
+                    Mode::NonPayable,
                 ),
-                expose(
-                    Count::Forget,
-                    "Forget",
-                    "forget(bool)",
-                    read,
-                    Payment::Reject,
-                ),
-                expose(Count::Zero, "Zero", "zero()", read, Payment::Reject),
+                expose(Count::Forget, "Forget", "forget(bool)", read, Mode::View),
+                expose(Count::Zero, "Zero", "zero()", read, Mode::View),
                 expose(
                     Count::Overflow,
                     "Overflow",
                     "overflow(uint32)",
                     write,
-                    Payment::Reject,
+                    Mode::NonPayable,
                 ),
             ],
             |call: Code<Expr>| {
@@ -57,14 +52,15 @@ impl Generate for Publish {
                 ${..methods},
             }
 
+            pub type Surface = (Constructor<(), NonPayable>, ${..signature}, Fallback<NonPayable>)
             ${handlers}
-            #[contract_init(FunctionCounter)]
+            #[contract_init(FunctionCounter, Surface)]
             fn install() uses (evm: mut Evm) {
                 ingot::turn::initialize()
                 evm.create_contract(dispatch)
             }
 
-            #[contract_runtime(FunctionCounter)]
+            #[contract_runtime(FunctionCounter, Surface)]
             fn dispatch() uses (evm: mut Evm) {
                 match ingot::turn::selector() {
                     ${cases}

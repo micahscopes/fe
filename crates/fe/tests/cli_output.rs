@@ -954,6 +954,7 @@ fn test_cli_build_actor_publication_abi() {
     };
     let full = abi("ProjectedCounter");
     assert_eq!(full, abi("DeclaredCounter"));
+    assert_eq!(full, abi("FunctionCounter"));
     assert_eq!(
         methods(&full),
         ["add", "get", "mix", "forget", "zero", "overflow"]
@@ -962,10 +963,12 @@ fn test_cli_build_actor_publication_abi() {
     // Returning a result must not add a state read to an otherwise pure arm.
     let echoes = abi("ProjectedBytes");
     assert_eq!(echoes, abi("DeclaredBytes"));
+    assert_eq!(echoes, abi("FunctionBytes"));
     assert_eq!(methods(&echoes), ["echo", "tagged"]);
     assert!(echoes.iter().all(|item| item["stateMutability"] == "pure"));
 
     let reads = abi("ReadOnly");
+    assert_eq!(reads, abi("FunctionReadOnly"));
     assert_eq!(methods(&reads), ["get", "zero"]);
     assert!(reads.iter().all(|item| item["type"] == "constructor"
         || (item["type"] == "function" && item["stateMutability"] == "view")));

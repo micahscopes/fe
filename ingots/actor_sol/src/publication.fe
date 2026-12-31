@@ -18,6 +18,7 @@ use core::meta::{
     PatFields,
     RecvArms,
     Stmts,
+    TyList,
     Uses,
     append,
     bind_local,
@@ -43,23 +44,30 @@ use core::reflect::{
 use std::abi::{Sol, sol}
 use std::evm::{Ctx, Evm}
 
-/// Whether a call to this operation may transfer value.
-pub enum Payment {
-    Reject,
-    Accept,
+pub use std::abi::entry::Mutability as Mode
+use std::contracts::{Method, NonPayable, Payable, Pure, View}
+
+// The advertised mode and the payment check come from the same selection.
+// Access to a field remains an independent choice, including on a paid read.
+fn policy(_ mode: Mode) -> Type {
+    match mode {
+        Mode::Payable => Payable,
+        Mode::NonPayable => NonPayable,
+        Mode::Pure => Pure,
+        Mode::View => View,
+    }
 }
-impl Copy for Payment {}
 
 // A wire name and signature describe one request. The last component
 // supplies the policy of the endpoint that publishes it.
-pub type Entry = (Type, Ident, Code<Expr>, (Code<Uses>, Payment, Code<Stmts>))
+pub type Entry = (Type, Ident, Code<Expr>, (Code<Uses>, Mode, Code<Stmts>))
 
 pub fn pure<const N: usize, const S: usize>(
     _ request: Type,
     _ name: [u8; N],
     _ signature: [u8; S],
 ) -> Entry {
-    expose(request, name, signature, empty<Uses>(), Payment::Reject)
+    expose(request, name, signature, empty<Uses>(), Mode::Pure)
 }
 
 /// Describe a public operation. Its request type supplies the fields and reply.
@@ -68,16 +76,16 @@ pub fn expose<const N: usize, const S: usize>(
     _ name: [u8; N],
     _ signature: [u8; S],
     _ access: Code<Uses>,
-    _ payment: Payment,
+    _ mode: Mode,
 ) -> Entry {
-    (request, ident_of(name), string_literal(signature, 0, S), (access, payment, empty<Stmts>()))
+    (request, ident_of(name), string_literal(signature, 0, S), (access, mode, empty<Stmts>()))
 }
 
 /// Restrict one published operation without changing the request family.
 pub fn require(_ entry: Entry, _ allowed: Code<Expr>) -> Entry {
-    let (request, name, signature, (access, payment, checks)) = entry
+    let (request, name, signature, (access, mode, checks)) = entry
     let guard: Code<Stmts> = quote stmts { assert(${allowed}) }
-    (request, name, signature, (access, payment, append(checks, guard)))
+    (request, name, signature, (access, mode, append(checks, guard)))
 }
 
 fn lookup<const N: usize>(_ request: Type, _ entries: [Entry; N]) -> Entry
@@ -226,10 +234,10 @@ uses (Reflect, F::E)
 fn receiver(_ wire: Ident, _ entry: Entry, _ pattern: Code<PatFields>, _ call: Code<Expr>) -> Code<
     RecvArms,
 > {
-    let (request, name, _, (access, payment, checks)) = entry
+    let (request, name, _, (access, mode, checks)) = entry
     // Return the typed value. The host writes it after the arm has finished.
-    match payment {
-        Payment::Accept => quote recv_arms {
+    match mode {
+        Mode::Payable => quote recv_arms {
             #[payable]
             ${wire}::${name} { ${..pattern} } -> <${request} as Request>::Reply
             uses (${..access})
@@ -238,7 +246,7 @@ fn receiver(_ wire: Ident, _ entry: Entry, _ pattern: Code<PatFields>, _ call: C
                 ${call}
             }
         },
-        Payment::Reject => quote recv_arms {
+        _ => quote recv_arms {
             ${wire}::${name} { ${..pattern} } -> <${request} as Request>::Reply
             uses (${..access})
             {
@@ -265,7 +273,7 @@ uses (evm: mut Evm)
     evm.return_value<Sol, T>(value)
 }
 
-pub type Functions = (Code<Item>, Code<Arm>)
+pub type Functions = (Code<TyList>, Code<Item>, Code<Arm>)
 
 /// Produce the contract arms and ordinary entry functions from one family.
 /// The supplied expression runs the checked call with the endpoint's effects.
@@ -286,18 +294,24 @@ uses (Reflect, F::E)
         let value: ${receiver_ty} = ${expression}
         value
     } }
-    let start = ((empty<MsgVariants>(), empty<RecvArms>()), (empty<Item>(), empty<Arm>()))
+    let start = (
+        (empty<MsgVariants>(), empty<RecvArms>()),
+        (empty<TyList>(), empty<Item>(), empty<Arm>()),
+    )
     fold_entries(
         family,
         entries,
         start,
         |output: (Publication, Functions), entry: Entry| {
-            let (publication, (items, cases)) = output
+            let (publication, (surface, items, cases)) = output
+            let (_, name, _, (_, mode, _)) = entry
+            let label = policy(mode)
+            let description: Code<TyList> = quote type { Method<${wire}::${name}, ${label}>, }
             let handler = method(wire, receiver_ty, target, entry)
             let arm = dispatch_arm(wire, entry, enter)
             (
                 add_receiver(publication, wire, target, entry),
-                (append(items, handler), append(cases, arm)),
+                (append(surface, description), append(items, handler), append(cases, arm)),
             )
         },
     )
@@ -334,10 +348,10 @@ fn dispatch_arm<F: Copy + Fn(Code<Expr>) -> Code<Expr>>(
 ) -> Code<Arm>
 uses F::E
 {
-    let (request, name, _, (_, payment, checks)) = entry
-    let guard: Code<Stmts> = match payment {
-        Payment::Accept => empty<Stmts>(),
-        Payment::Reject => quote stmts { reject_value() },
+    let (request, name, _, (_, mode, checks)) = entry
+    let guard: Code<Stmts> = match mode {
+        Mode::Payable => empty<Stmts>(),
+        _ => quote stmts { reject_value() },
     }
     // The decoded message stays in scope while the endpoint lends state.
     // The host writes the answer after that loan has ended.
