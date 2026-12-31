@@ -1,0 +1,34 @@
+use actor_sol::publication::{expose, project, read}
+use core::meta::{Code, Expr, Generate, Item, ident_of}
+use core::reflect::Reflect
+use counter::{Count, Counter, State}
+
+struct Reader {}
+
+impl Generate for Reader {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let wire = ident_of("Wire")
+        let state = read("state", quote type { State })
+        let mix = expose(Count::Mix, "Mix", "mix(uint32,uint32,uint32)", [state])
+        let ((variants, _), (_, methods, _)) = project(
+            (Count::Mix,),
+            wire,
+            Counter,
+            quote { Counter {} },
+            [mix],
+            |call: Code<Expr>| {
+                call
+            },
+        )
+        // Only the method is checked here. A contract arm would also reject
+        // the attempt to run a writing handler with a read-only grant.
+        quote {
+            pub msg ${wire} {
+                ${..variants},
+            }
+            ${methods}
+        }
+    }
+}
+
+pub mod reader with (Reader)

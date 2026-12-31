@@ -1,4 +1,4 @@
-use actor::{Handles, Request, direct, fold_requests}
+use actor::{Request, direct, fold_requests}
 use core::abi::{AbiSize, Encode}
 use core::contracts::{ContractHost, decode_runtime_args}
 use core::functional::Fn
@@ -18,6 +18,7 @@ use core::meta::{
     PatFields,
     RecvArms,
     Stmts,
+    Ty,
     TyList,
     Uses,
     append,
@@ -44,7 +45,7 @@ use core::reflect::{
 use std::abi::{Sol, sol}
 use std::evm::{Ctx, Evm}
 
-pub use std::abi::entry::Mutability as Mode
+use std::abi::entry::{Mutability as Mode, method_mutability}
 use std::contracts::{Method, NonPayable, Payable, Pure, View}
 
 // The advertised mode and the payment check come from the same selection.
@@ -60,25 +61,72 @@ fn policy(_ mode: Mode) -> Type {
 
 // A wire name and signature describe one request. The last component
 // supplies the policy of the endpoint that publishes it.
-pub type Entry = (Type, Ident, Code<Expr>, (Code<Uses>, Mode, Code<Stmts>))
+pub type Entry = (Type, Ident, Code<Expr>, (Effects, Mode, Code<Stmts>))
+
+// A contract refers to a field by name. A standalone function also needs
+// its type. Generate both lists from the same grants.
+pub type Effects = (Code<Uses>, Code<Uses>)
+
+/// One named field or contract effect. The same permission supplies the
+/// receiver's uses clause and the mutability of its public method.
+pub enum Permission {
+    Read,
+    Write,
+}
+impl Copy for Permission {}
+
+pub type Grant = (Ident, Code<Ty>, Permission)
+
+pub fn read<const N: usize>(_ name: [u8; N], _ ty: Code<Ty>) -> Grant {
+    (ident_of(name), ty, Permission::Read)
+}
+
+pub fn write<const N: usize>(_ name: [u8; N], _ ty: Code<Ty>) -> Grant {
+    (ident_of(name), ty, Permission::Write)
+}
 
 pub fn pure<const N: usize, const S: usize>(
     _ request: Type,
     _ name: [u8; N],
     _ signature: [u8; S],
 ) -> Entry {
-    expose(request, name, signature, empty<Uses>(), Mode::Pure)
+    expose<N, S, 0>(request, name, signature, [])
 }
 
-/// Describe a public operation. Its request type supplies the fields and reply.
-pub fn expose<const N: usize, const S: usize>(
+/// The request supplies the payload and reply. The endpoint chooses which
+/// effects the handler may use. A grant to write rules out a view method.
+pub fn expose<const N: usize, const S: usize, const G: usize>(
     _ request: Type,
     _ name: [u8; N],
     _ signature: [u8; S],
-    _ access: Code<Uses>,
-    _ mode: Mode,
+    _ grants: [Grant; G],
 ) -> Entry {
-    (request, ident_of(name), string_literal(signature, 0, S), (access, mode, empty<Stmts>()))
+    var fields = empty<Uses>()
+    var requirements = empty<Uses>()
+    var writes = false
+    for i in 0 .. G {
+        let (field, ty, permission) = grants[i]
+        match permission {
+            Permission::Read => {
+                fields = append(fields, quote uses { ${field} })
+                requirements = append(requirements, quote uses { ${field}: ${ty} })
+            },
+            Permission::Write => {
+                writes = true
+                fields = append(fields, quote uses { mut ${field} })
+                requirements = append(requirements, quote uses { ${field}: mut ${ty} })
+            },
+        }
+    }
+    let effects = (fields, requirements)
+    let mode = method_mutability(G != 0, writes)
+    (request, ident_of(name), string_literal(signature, 0, S), (effects, mode, empty<Stmts>()))
+}
+
+/// Accept value without granting additional access to the receiver.
+pub fn payable(_ entry: Entry) -> Entry {
+    let (request, name, signature, (effects, _, checks)) = entry
+    (request, name, signature, (effects, Mode::Payable, checks))
 }
 
 /// Restrict one published operation without changing the request family.
@@ -234,7 +282,7 @@ uses (Reflect, F::E)
 fn receiver(_ wire: Ident, _ entry: Entry, _ pattern: Code<PatFields>, _ call: Code<Expr>) -> Code<
     RecvArms,
 > {
-    let (request, name, _, (access, mode, checks)) = entry
+    let (request, name, _, ((access, _), mode, checks)) = entry
     // Return the typed value. The host writes it after the arm has finished.
     match mode {
         Mode::Payable => quote recv_arms {
@@ -307,7 +355,7 @@ uses (Reflect, F::E)
             let (_, name, _, (_, mode, _)) = entry
             let label = policy(mode)
             let description: Code<TyList> = quote type { Method<${wire}::${name}, ${label}>, }
-            let handler = method(wire, receiver_ty, target, entry)
+            let handler = method(wire, target, entry)
             let arm = dispatch_arm(wire, entry, enter)
             (
                 add_receiver(publication, wire, target, entry),
@@ -317,10 +365,12 @@ uses (Reflect, F::E)
     )
 }
 
-fn method(_ wire: Ident, _ receiver_ty: Type, _ target: Code<Expr>, _ entry: Entry) -> Code<Item>
+fn method(_ wire: Ident, _ target: Code<Expr>, _ entry: Entry) -> Code<Item>
 uses (Reflect)
 {
-    let (request, name, _, _) = entry
+    // Check the handler and caller guard using only this operation's grants.
+    // The enclosing dispatch may have access to additional mutable state.
+    let (request, name, _, ((_, requirements), _, checks)) = entry
     bind<Item>(
         (target, request),
         0,
@@ -329,9 +379,8 @@ uses (Reflect)
         |pattern: Code<PatFields>, call: Code<Expr>| {
             quote {
                 impl ${wire}::${name} {
-                    fn apply(own self) -> <${request} as Request>::Reply
-                    uses <${receiver_ty} as Handles<${request}>>::E
-                    {
+                    fn apply(own self) -> <${request} as Request>::Reply uses (${..requirements}) {
+                        ${..checks}
                         let ${wire}::${name} { ${..pattern} } = self
                         ${call}
                     }
@@ -348,7 +397,7 @@ fn dispatch_arm<F: Copy + Fn(Code<Expr>) -> Code<Expr>>(
 ) -> Code<Arm>
 uses F::E
 {
-    let (request, name, _, (_, mode, checks)) = entry
+    let (request, name, _, (_, mode, _)) = entry
     let guard: Code<Stmts> = match mode {
         Mode::Payable => empty<Stmts>(),
         _ => quote stmts { reject_value() },
@@ -360,12 +409,7 @@ uses F::E
         |message: ParamBinding| {
             let pat = message.pattern()
             let value = message.value()
-            let run = enter(
-                quote { {
-                    ${..checks}
-                    ${wire}::${name}::apply(${value})
-                } },
-            )
+            let run = enter(quote { ${wire}::${name}::apply(${value}) })
             quote stmts {
                 let ${pat} = receive<${wire}::${name}>()
                 let answer: <${request} as Request>::Reply = ${run}

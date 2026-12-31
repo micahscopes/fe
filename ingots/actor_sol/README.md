@@ -35,19 +35,30 @@ two operations from a counter that implements six. The owner can call both.
 A guest can only call `Get`. Even the owner cannot use this endpoint to write.
 
 ```fe
-let get = expose(Count::Get, "Get", "get()", read, Payment::Reject)
-let zero = expose(Count::Zero, "Zero", "zero()", restricted, Payment::Reject)
+let state = read("state", quote type { State })
+let restricted = [state, read("owner", quote type { Owner }), read("ctx", quote type { Ctx })]
+let get = expose(Count::Get, "Get", "get()", [state])
+let zero = expose(Count::Zero, "Zero", "zero()", restricted)
 let (methods, arms) = publish(Reads, wire, target, [get, require(zero, allowed)])
 ```
 
 [`publish`](src/publication.fe) takes the ordered request family, the name
 of the wire interface, the receiver expression and one entry per request.
-The family decides which operations exist on the endpoint. Each entry
-specifies a wire name, signature, effects and payment policy. `require`
-adds a caller check before the handler runs.
+The family chooses which operations exist on the endpoint. Each entry
+specifies a wire name, signature and the effects needed by the handler and
+its caller check. `require` adds that check. Use `payable(get)` to accept
+value without granting a write.
 
-The two results splice into an ordinary `msg` and `recv`. Both get their
-reply types from the requests. The contract supplies storage and initialization.
+The two results splice into a `msg` and a `recv`. Both get their reply
+types from the requests. The contract supplies storage and initialization.
+
+The [counter](../actor/tests/publication/src/generate.fe) also uses
+`project` to generate ordinary functions for the same requests. A grant
+such as `write("state", quote type { State })` supplies the field in the
+receiver, the typed effect in the function and the public method label.
+The function checks the guard and handler with that grant, even when
+the dispatcher can access more state. An endpoint that supplies the
+storage must run the generated call once and return its answer.
 
 ## How many bytes belong to the reply?
 
