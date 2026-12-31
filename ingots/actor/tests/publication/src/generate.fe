@@ -1,7 +1,9 @@
+use core::contracts::ContractHost
+use std::evm::Evm
 use core::meta::{Code, Expr, Generate, Item, Uses, ident_of}
 use core::reflect::Reflect
 use counter::{Count, Counter, State}
-use actor_sol::publication::{Payment, expose, publish}
+use actor_sol::publication::{Payment, expose, project}
 
 struct Publish {}
 
@@ -11,9 +13,10 @@ impl Generate for Publish {
         let write: Code<Uses> = quote uses { mut state }
         let wire = ident_of("Wire")
         let target: Code<Expr> = quote { Counter {} }
-        let (methods, arms) = publish(
+        let ((methods, arms), (handlers, cases)) = project(
             Count::Family,
             wire,
+            Counter,
             target,
             [
                 expose(Count::Add, "Add", "add(uint32)", write, Payment::Accept),
@@ -41,10 +44,32 @@ impl Generate for Publish {
                     Payment::Reject,
                 ),
             ],
+            |call: Code<Expr>| {
+                quote {
+                    ingot::turn::turn(|state: mut State| {
+                        with (state) { ${call} }
+                    })
+                }
+            },
         )
         quote {
             pub msg ${wire} {
                 ${..methods},
+            }
+
+            ${handlers}
+            #[contract_init(FunctionCounter)]
+            fn install() uses (evm: mut Evm) {
+                ingot::turn::initialize()
+                evm.create_contract(dispatch)
+            }
+
+            #[contract_runtime(FunctionCounter)]
+            fn dispatch() uses (evm: mut Evm) {
+                match ingot::turn::selector() {
+                    ${cases}
+                    _ => ingot::turn::fallback(),
+                }
             }
 
             pub contract ProjectedCounter {

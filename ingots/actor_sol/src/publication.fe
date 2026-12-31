@@ -1,5 +1,12 @@
-use actor::{Request, direct, fold_requests}
+use actor::{Handles, Request, direct, fold_requests}
+use core::abi::{AbiSize, Encode}
+use core::contracts::{ContractHost, decode_runtime_args}
+use core::functional::Fn
+use core::marker::{Copy, Droppable}
 use core::meta::{
+    Arm,
+    Item,
+    ParamResult,
     Code,
     DiagSite,
     Expr,
@@ -13,6 +20,7 @@ use core::meta::{
     Stmts,
     Uses,
     append,
+    bind_local,
     bind_param,
     construct,
     empty,
@@ -32,7 +40,8 @@ use core::reflect::{
     kind_of,
     type_eq,
 }
-use std::abi::sol
+use std::abi::{Sol, sol}
+use std::evm::{Ctx, Evm}
 
 /// Whether a call to this operation may transfer value.
 pub enum Payment {
@@ -41,8 +50,17 @@ pub enum Payment {
 }
 impl Copy for Payment {}
 
-/// A request paired with its wire name, signature, effects, payment rule and checks.
-pub type Entry = (Type, Ident, Code<Expr>, Code<Uses>, Payment, Code<Stmts>)
+// A wire name and signature describe one request. The last component
+// supplies the policy of the endpoint that publishes it.
+pub type Entry = (Type, Ident, Code<Expr>, (Code<Uses>, Payment, Code<Stmts>))
+
+pub fn pure<const N: usize, const S: usize>(
+    _ request: Type,
+    _ name: [u8; N],
+    _ signature: [u8; S],
+) -> Entry {
+    expose(request, name, signature, empty<Uses>(), Payment::Reject)
+}
 
 /// Describe a public operation. Its request type supplies the fields and reply.
 pub fn expose<const N: usize, const S: usize>(
@@ -52,14 +70,14 @@ pub fn expose<const N: usize, const S: usize>(
     _ access: Code<Uses>,
     _ payment: Payment,
 ) -> Entry {
-    (request, ident_of(name), string_literal(signature, 0, S), access, payment, empty<Stmts>())
+    (request, ident_of(name), string_literal(signature, 0, S), (access, payment, empty<Stmts>()))
 }
 
 /// Restrict one published operation without changing the request family.
 pub fn require(_ entry: Entry, _ allowed: Code<Expr>) -> Entry {
-    let (request, name, signature, access, payment, checks) = entry
+    let (request, name, signature, (access, payment, checks)) = entry
     let guard: Code<Stmts> = quote stmts { assert(${allowed}) }
-    (request, name, signature, access, payment, append(checks, guard))
+    (request, name, signature, (access, payment, append(checks, guard)))
 }
 
 fn lookup<const N: usize>(_ request: Type, _ entries: [Entry; N]) -> Entry
@@ -93,30 +111,59 @@ pub fn publish<const N: usize>(
 ) -> Publication
 uses (Reflect)
 {
+    fold_entries(
+        family,
+        entries,
+        (empty<MsgVariants>(), empty<RecvArms>()),
+        |output: Publication, entry: Entry| {
+            add_receiver(output, wire, target, entry)
+        },
+    )
+}
+
+fn add_receiver(
+    _ output: Publication,
+    _ wire: Ident,
+    _ target: Code<Expr>,
+    _ entry: Entry,
+) -> Publication
+uses (Reflect)
+{
+    let (methods, arms) = output
+    let arm = bind<RecvArms>(
+        (target, entry.0),
+        0,
+        empty<PatFields>(),
+        empty<Init>(),
+        |pattern: Code<PatFields>, call: Code<Expr>| {
+            receiver(wire, entry, pattern, call)
+        },
+    )
+    (append(methods, declare(entry)), append(arms, arm))
+}
+
+fn fold_entries<T: Copy, const N: usize, F: Copy + Fn(T, Entry) -> T>(
+    _ family: Type,
+    _ entries: [Entry; N],
+    _ initial: T,
+    _ step: F,
+) -> T
+uses (Reflect, F::E)
+{
     if field_count(family) != N {
         fail(DiagSite::Call, "expected one wire entry per request")
     }
-    let start = (empty<MsgVariants>(), empty<RecvArms>())
     fold_requests(
         family,
-        start,
-        |output: Publication, request: Type| {
-            let (methods, arms) = output
-            let entry = lookup(request, entries)
-            let method = declare(entry)
-            let arm = bind(
-                (wire, target, entry),
-                0,
-                empty<PatFields>(),
-                empty<Init>(),
-            )
-            (append(methods, method), append(arms, arm))
+        initial,
+        |output: T, request: Type| {
+            step(output, lookup(request, entries))
         },
     )
 }
 
 fn declare(_ entry: Entry) -> Code<MsgVariants> uses (Reflect) {
-    let (request, name, signature, _, _, _) = entry
+    let (request, name, signature, _) = entry
     if kind_of(request) != TypeKind::Struct || !all_fields_visible(request) {
         fail(
             DiagSite::Type(request),
@@ -136,28 +183,32 @@ fn declare(_ entry: Entry) -> Code<MsgVariants> uses (Reflect) {
     }
 }
 
-type Receiver = (Ident, Code<Expr>, Entry)
+type Receiver = (Code<Expr>, Type)
 
-// Each binding supplies the pattern and the value of the same declared field.
-fn bind(_ receiver: Receiver, _ i: usize, _ pattern: Code<PatFields>, _ args: Code<Init>) -> Code<
-    RecvArms,
->
-uses (Reflect)
+// Both forms bind each declared field to the corresponding argument.
+fn bind<K: ParamResult, F: Copy + Fn(Code<PatFields>, Code<Expr>) -> Code<K>>(
+    _ spec: Receiver,
+    _ i: usize,
+    _ pattern: Code<PatFields>,
+    _ args: Code<Init>,
+    _ emit: F,
+) -> Code<K>
+uses (Reflect, F::E)
 {
-    let (wire, target, entry) = receiver
-    let (request, name, _, access, payment, checks) = entry
+    let (target, request) = spec
     if i < field_count(request) {
         let label = field_name(field(request, i))
-        return bind_param<RecvArms>(
+        return bind_param<K>(
             label,
             |arg: ParamBinding| {
                 let pat = arg.pattern()
                 let part: Code<PatFields> = quote pat_fields { ${label}: ${pat} }
-                bind(
-                    receiver,
+                bind<K>(
+                    spec,
                     i + 1,
                     append(pattern, part),
                     append(args, init(arg.value())),
+                    emit,
                 )
             },
         )
@@ -166,10 +217,16 @@ uses (Reflect)
     let call: Code<
         Expr,
     > = quote { {
-        ${..checks}
         var service = ${target}
         direct(mut service, ${input})
     } }
+    emit(pattern, call)
+}
+
+fn receiver(_ wire: Ident, _ entry: Entry, _ pattern: Code<PatFields>, _ call: Code<Expr>) -> Code<
+    RecvArms,
+> {
+    let (request, name, _, (access, payment, checks)) = entry
     // Return the typed value. The host writes it after the arm has finished.
     match payment {
         Payment::Accept => quote recv_arms {
@@ -177,6 +234,7 @@ uses (Reflect)
             ${wire}::${name} { ${..pattern} } -> <${request} as Request>::Reply
             uses (${..access})
             {
+                ${..checks}
                 ${call}
             }
         },
@@ -184,8 +242,127 @@ uses (Reflect)
             ${wire}::${name} { ${..pattern} } -> <${request} as Request>::Reply
             uses (${..access})
             {
+                ${..checks}
                 ${call}
             }
         },
+    }
+}
+
+pub fn reject_value() uses (evm: mut Evm) {
+    if evm.value().as_wei() != 0 {
+        evm.abort()
+    }
+}
+
+fn receive<M: core::MsgVariant<Sol> + AbiSize>() -> M uses (evm: mut Evm) {
+    decode_runtime_args<Evm, Sol, M>(mut evm)
+}
+
+fn reply<T: Encode<Sol> + AbiSize + Droppable>(_ value: own T) -> !
+uses (evm: mut Evm)
+{
+    evm.return_value<Sol, T>(value)
+}
+
+pub type Functions = (Code<Item>, Code<Arm>)
+
+/// Produce the contract arms and ordinary entry functions from one family.
+/// The supplied expression runs the checked call with the endpoint's effects.
+/// It must evaluate that call once. Its result must be the request's reply.
+pub fn project<const N: usize, F: Copy + Fn(Code<Expr>) -> Code<Expr>>(
+    _ family: Type,
+    _ wire: Ident,
+    _ receiver_ty: Type,
+    _ expression: Code<Expr>,
+    _ entries: [Entry; N],
+    _ enter: F,
+) -> (Publication, Functions)
+uses (Reflect, F::E)
+{
+    let target: Code<
+        Expr,
+    > = quote { {
+        let value: ${receiver_ty} = ${expression}
+        value
+    } }
+    let start = ((empty<MsgVariants>(), empty<RecvArms>()), (empty<Item>(), empty<Arm>()))
+    fold_entries(
+        family,
+        entries,
+        start,
+        |output: (Publication, Functions), entry: Entry| {
+            let (publication, (items, cases)) = output
+            let handler = method(wire, receiver_ty, target, entry)
+            let arm = dispatch_arm(wire, entry, enter)
+            (
+                add_receiver(publication, wire, target, entry),
+                (append(items, handler), append(cases, arm)),
+            )
+        },
+    )
+}
+
+fn method(_ wire: Ident, _ receiver_ty: Type, _ target: Code<Expr>, _ entry: Entry) -> Code<Item>
+uses (Reflect)
+{
+    let (request, name, _, _) = entry
+    bind<Item>(
+        (target, request),
+        0,
+        empty<PatFields>(),
+        empty<Init>(),
+        |pattern: Code<PatFields>, call: Code<Expr>| {
+            quote {
+                impl ${wire}::${name} {
+                    fn apply(own self) -> <${request} as Request>::Reply
+                    uses <${receiver_ty} as Handles<${request}>>::E
+                    {
+                        let ${wire}::${name} { ${..pattern} } = self
+                        ${call}
+                    }
+                }
+            }
+        },
+    )
+}
+
+fn dispatch_arm<F: Copy + Fn(Code<Expr>) -> Code<Expr>>(
+    _ wire: Ident,
+    _ entry: Entry,
+    _ enter: F,
+) -> Code<Arm>
+uses F::E
+{
+    let (request, name, _, (_, payment, checks)) = entry
+    let guard: Code<Stmts> = match payment {
+        Payment::Accept => empty<Stmts>(),
+        Payment::Reject => quote stmts { reject_value() },
+    }
+    // The decoded message stays in scope while the endpoint lends state.
+    // The host writes the answer after that loan has ended.
+    let body = bind_local(
+        ident_of("message"),
+        |message: ParamBinding| {
+            let pat = message.pattern()
+            let value = message.value()
+            let run = enter(
+                quote { {
+                    ${..checks}
+                    ${wire}::${name}::apply(${value})
+                } },
+            )
+            quote stmts {
+                let ${pat} = receive<${wire}::${name}>()
+                let answer: <${request} as Request>::Reply = ${run}
+                reply(answer)
+            }
+        },
+    )
+    quote {
+        <${wire}::${name} as core::MsgVariant<Sol>>::SELECTOR => {
+            ${..guard}
+            ${..body}
+        }
     }
 }
