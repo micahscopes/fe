@@ -6565,9 +6565,10 @@ pub mod slotted with (SlotGen)
         .all_funcs(&db)
         .iter()
         .filter_map(|func| match func.manual_contract_root_attr(&db) {
-            Some(ManualContractRootAttr::Init { contract_name }) => {
-                Some(contract_name.data(&db).to_string())
-            }
+            Some(ManualContractRootAttr::Init {
+                contract_name,
+                interface: None,
+            }) => Some(contract_name.data(&db).to_string()),
             _ => None,
         })
         .collect();
@@ -6582,6 +6583,7 @@ pub mod slotted with (SlotGen)
                 func.manual_contract_root_attr(&db)
                     == Some(ManualContractRootAttr::Runtime {
                         contract_name: StringId::new(&db, "Example".to_string()),
+                        interface: None,
                     })
             })
             .count(),
