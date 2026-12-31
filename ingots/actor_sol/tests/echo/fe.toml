@@ -1,0 +1,7 @@
+[ingot]
+name = "echo"
+version = "0.1.0"
+
+[dependencies]
+actor_sol = { path = "../.." }
+actor = { path = "../../../actor" }

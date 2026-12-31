@@ -1,10 +1,8 @@
-use std::contracts::{Constructor, NonPayable}
-use core::contracts::ContractHost
 use core::functional::FnOnce
 use core::meta::{Code, Expr, Generate, Item, ident_of}
 use core::reflect::Reflect
 use counter::{Count, Counter, State}
-use actor_sol::publication::{expose, project, read, reject_value, require}
+use actor_sol::publication::{endpoint, expose, project, read, require}
 use std::evm::{Ctx, Evm, RawStorage, storage_at}
 
 // Counter implements six operations. This endpoint deliberately offers only two.
@@ -20,7 +18,6 @@ fn is_owner() -> bool uses (ctx: Ctx, owner: Owner) {
 struct Stored { state: State, owner: Owner }
 
 fn initialize() uses (evm: mut Evm) {
-    reject_value()
     let caller = evm.caller().word()
     with (RawStorage = evm) {
         let store = unsafe {
@@ -56,7 +53,7 @@ impl Generate for PublishReads {
         let target: Code<Expr> = quote { Counter {} }
         let get = expose(Count::Get, "Get", "get()", [state])
         let zero = expose(Count::Zero, "Zero", "zero()", restricted)
-        let ((methods, arms), (signature, handlers, cases)) = project(
+        let ((methods, arms), functions) = project(
             Reads,
             wire,
             Counter,
@@ -70,28 +67,18 @@ impl Generate for PublishReads {
                 }
             },
         )
+        let entry = endpoint(
+            ident_of("FunctionReadOnly"),
+            functions,
+            initialize: Option::Some(quote { initialize() }),
+            fallback: Option::None,
+        )
         quote {
             pub msg ${wire} {
                 ${..methods},
             }
 
-            pub type Surface = (Constructor<(), NonPayable>, ${..signature})
-            ${handlers}
-            #[contract_init(FunctionReadOnly, Surface)]
-            fn install() uses (evm: mut Evm) {
-                initialize()
-                evm.create_contract(dispatch)
-            }
-
-            #[contract_runtime(FunctionReadOnly, Surface)]
-            fn dispatch() uses (evm: mut Evm) {
-                match evm.runtime_selector<
-                    std::abi::Sol,
-                >() {
-                    ${cases}
-                    _ => evm.abort(),
-                }
-            }
+            ${entry}
 
             pub contract ReadOnly uses (ctx: Ctx) {
                 mut state: State,

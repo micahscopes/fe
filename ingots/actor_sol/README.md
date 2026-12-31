@@ -28,6 +28,27 @@ A local encoding error after the handler runs leaves its state changes
 in place. A contract can instead revert the call, as the
 [record example](../../tests/evm_input/wide) does.
 
+## Publish one operation without a contract
+
+The [echo example](tests/echo/src/lib.fe) defines a request and a handler
+with no stored state. Publishing it takes one method description.
+
+```fe
+stateless(
+    ident_of("FixedEcho"),
+    (Echo,),
+    Mirror,
+    [pure(Echo, "Echo", "echo(bytes1,bytes32)")],
+)
+```
+
+Inside `Generate::generate`, this returns the complete module contents.
+Each call starts with a fresh `Mirror {}`. Its only method returns both
+fields in order. The generated interface has no constructor arguments
+or fallback. The library emits a wire `msg` and two entry functions.
+Build the [package](tests/echo/fe.toml) with `fe build --emit abi` to
+inspect the single public method in `FixedEcho.abi.json`.
+
 ## Which operations appear in a contract?
 
 The [read-only endpoint](../actor/tests/publication/src/reads.fe) selects
@@ -59,6 +80,12 @@ receiver, the typed effect in the function and the public method label.
 The function checks the guard and handler with that grant, even when
 the dispatcher can access more state. An endpoint that supplies the
 storage must run the generated call once and return its answer.
+
+Pass the functions from `project` to `endpoint` to share the installation
+and dispatch code. The optional initializer and fallback each take no
+arguments, reject payment and return unit. A short or unknown selector
+runs the fallback if present. An invalid argument to a recognized method
+always aborts.
 
 ## How many bytes belong to the reply?
 

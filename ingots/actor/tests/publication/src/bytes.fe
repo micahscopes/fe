@@ -1,11 +1,10 @@
 use actor::{Handles, Request}
 use core::abi::Bytes
-use core::contracts::ContractHost
 use core::meta::{Code, Expr, Generate, Item, ident_of}
 use core::reflect::Reflect
-use actor_sol::publication::{project, pure, reject_value}
-use std::abi::{Sol, sol}
-use std::evm::{Call, Create, Ctx, Evm}
+use actor_sol::publication::{endpoint, project, pure}
+use std::abi::sol
+use std::evm::{Call, Create, Evm}
 
 // One dynamic result has an outer offset. Two results already form a list.
 pub msg Calls {
@@ -66,7 +65,7 @@ impl Generate for Publish {
             pure(Tagged, "Tagged", "tagged(bytes,uint32)"),
             pure(Echo, "Echo", "echo(bytes)"),
         ]
-        let ((methods, arms), (signature, handlers, cases)) = project(
+        let ((methods, arms), functions) = project(
             Family,
             wire,
             Mirror,
@@ -75,6 +74,12 @@ impl Generate for Publish {
             |call: Code<Expr>| {
                 call
             },
+        )
+        let entry = endpoint(
+            ident_of("FunctionBytes"),
+            functions,
+            initialize: Option::None,
+            fallback: Option::None,
         )
         quote {
             pub msg ${wire} {
@@ -86,22 +91,7 @@ impl Generate for Publish {
                 }
             }
 
-            pub type Surface = (${..signature})
-            ${handlers}
-            #[contract_init(FunctionBytes, Surface)]
-            fn install() uses (evm: mut Evm) {
-                reject_value()
-                evm.create_contract(dispatch)
-            }
-            #[contract_runtime(FunctionBytes, Surface)]
-            fn dispatch() uses (evm: mut Evm) {
-                match evm.runtime_selector<
-                    Sol,
-                >() {
-                    ${cases}
-                    _ => evm.abort(),
-                }
-            }
+            ${entry}
         }
     }
 }

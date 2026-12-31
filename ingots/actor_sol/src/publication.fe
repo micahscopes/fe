@@ -1,5 +1,5 @@
 use actor::{Request, direct, fold_requests}
-use core::abi::{AbiSize, Encode}
+use core::abi::{Abi, AbiSize, ByteInput, ByteSource, Encode}
 use core::contracts::{ContractHost, decode_runtime_args}
 use core::functional::Fn
 use core::marker::{Copy, Droppable}
@@ -46,7 +46,7 @@ use std::abi::{Sol, sol}
 use std::evm::{Ctx, Evm}
 
 use std::abi::entry::{Mutability as Mode, method_mutability}
-use std::contracts::{Method, NonPayable, Payable, Pure, View}
+use std::contracts::{Constructor, Fallback, Method, NonPayable, Payable, Pure, View}
 
 // The advertised mode and the payment check come from the same selection.
 // Access to a field remains an independent choice, including on a paid read.
@@ -305,7 +305,7 @@ fn receiver(_ wire: Ident, _ entry: Entry, _ pattern: Code<PatFields>, _ call: C
     }
 }
 
-pub fn reject_value() uses (evm: mut Evm) {
+fn reject_value() uses (evm: mut Evm) {
     if evm.value().as_wei() != 0 {
         evm.abort()
     }
@@ -422,5 +422,96 @@ uses F::E
             ${..guard}
             ${..body}
         }
+    }
+}
+
+/// Install the selected methods. Both roots use the same ordered interface.
+/// An initializer takes no arguments. A fallback handles short input and
+/// unknown selectors. Both reject payment and return no value.
+pub fn endpoint(
+    _ object: Ident,
+    _ functions: Functions,
+    initialize: Option<Code<Expr>>,
+    fallback: Option<Code<Expr>>,
+) -> Code<Item> {
+    let (methods, handlers, cases) = functions
+    let (surface, setup): (Code<TyList>, Code<Stmts>) = match initialize {
+        Option::None => (methods, empty<Stmts>()),
+        Option::Some(start) => {
+            let init: Code<TyList> = quote type { Constructor<(), NonPayable>, }
+            (append(init, methods), quote stmts { let _: () = ${start} })
+        },
+    }
+    let (entries, otherwise): (Code<TyList>, Code<Stmts>) = match fallback {
+        Option::None => (surface, quote stmts { evm.abort() }),
+        Option::Some(handle) => {
+            let last: Code<TyList> = quote type { Fallback<NonPayable>, }
+            let finish = quote stmts {
+                reject_value()
+                let _: () = ${handle}
+                evm.return_unit()
+            }
+            (append(surface, last), finish)
+        },
+    }
+    quote {
+        type Surface = (${..entries})
+        ${handlers}
+
+        #[contract_init(${object}, Surface)]
+        fn install() uses (evm: mut Evm) {
+            reject_value()
+            ${..setup}
+            evm.create_contract(dispatch)
+        }
+
+        #[contract_runtime(${object}, Surface)]
+        fn dispatch() uses (evm: mut Evm) {
+            let input = evm.input()
+            if input.len() >= Sol::SELECTOR_SIZE {
+                match Sol::selector_from_prefix(
+                    input.word_at(0),
+                ) {
+                    ${cases}
+                    _ => {}
+                }
+            }
+            ${..otherwise}
+        }
+    }
+}
+
+/// Publish an empty receiver with no stored state. Each call constructs
+/// a fresh receiver. Unrecognized input and payments at creation revert.
+pub fn stateless<const N: usize>(
+    _ object: Ident,
+    _ family: Type,
+    _ receiver: Type,
+    _ entries: [Entry; N],
+) -> Code<Item>
+uses (Reflect)
+{
+    let wire = ident_of("Methods")
+    let ((variants, _), functions) = project(
+        family,
+        wire,
+        receiver,
+        construct(receiver, empty<Init>()),
+        entries,
+        |call: Code<Expr>| {
+            call
+        },
+    )
+    let roots = endpoint(
+        object,
+        functions,
+        initialize: Option::None,
+        fallback: Option::None,
+    )
+    quote {
+        pub msg ${wire} {
+            ${..variants},
+        }
+        ${roots}
     }
 }

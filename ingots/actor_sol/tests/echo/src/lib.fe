@@ -1,0 +1,37 @@
+use actor::{Handles, Request}
+use actor_sol::publication::{pure, stateless}
+use core::meta::{Code, Generate, Item, ident_of}
+use core::reflect::Reflect
+use std::abi::FixedBytes
+
+pub struct Echo { pub left: FixedBytes<1>, pub right: FixedBytes<32> }
+
+impl Request for Echo {
+    type Reply = (FixedBytes<1>, FixedBytes<32>)
+}
+
+pub struct Mirror {}
+
+impl Handles<Echo> for Mirror {
+    uses E = ()
+
+    fn handle(mut self, _ request: own Echo) -> (FixedBytes<1>, FixedBytes<32>) {
+        let Echo { left, right } = request
+        (left, right)
+    }
+}
+
+struct Publish {}
+
+impl Generate for Publish {
+    fn generate() -> Code<Item> uses (Reflect) {
+        stateless(
+            ident_of("FixedEcho"),
+            (Echo,),
+            Mirror,
+            [pure(Echo, "Echo", "echo(bytes1,bytes32)")],
+        )
+    }
+}
+
+pub mod published with (Publish)

@@ -923,22 +923,10 @@ pub contract Test {
     assert_eq!(exit_code, 0, "fe build failed:\n{output}");
 }
 
-#[test]
-fn test_cli_build_actor_publication_abi() {
-    fn methods(abi: &[Value]) -> Vec<(&str, &str)> {
-        abi.iter()
-            .filter(|item| item["type"] == "function")
-            .map(|item| {
-                (
-                    item["name"].as_str().unwrap(),
-                    item["stateMutability"].as_str().unwrap(),
-                )
-            })
-            .collect()
-    }
-
-    let example =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/actor/tests/publication");
+fn build_actor_abi(example: &str) -> impl Fn(&str) -> Vec<Value> {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../ingots")
+        .join(example);
     let out = tempdir().unwrap();
     let (output, status) = run_fe_main_in_dir(
         &[
@@ -953,10 +941,46 @@ fn test_cli_build_actor_publication_abi() {
     );
     assert_eq!(status, 0, "fe build failed:\n{output}");
 
-    let abi = |name: &str| -> Vec<Value> {
+    move |name: &str| {
         let file = out.path().join(format!("{name}.abi.json"));
         serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+    }
+}
+
+#[test]
+fn test_cli_build_single_actor_method_without_contract_syntax() {
+    let abi = build_actor_abi("actor_sol/tests/echo");
+    let methods = abi("FixedEcho");
+    let [method] = methods.as_slice() else {
+        panic!("expected one public method, got {methods:?}");
     };
+    assert_eq!(method["type"], "function");
+    assert_eq!(method["name"], "echo");
+    assert_eq!(method["stateMutability"], "pure");
+    assert_eq!(method["inputs"][0]["name"], "left");
+    assert_eq!(method["inputs"][1]["name"], "right");
+    for list in ["inputs", "outputs"] {
+        assert_eq!(method[list].as_array().unwrap().len(), 2);
+        assert_eq!(method[list][0]["type"], "bytes1");
+        assert_eq!(method[list][1]["type"], "bytes32");
+    }
+}
+
+#[test]
+fn test_cli_build_actor_publication_abi() {
+    fn methods(abi: &[Value]) -> Vec<(&str, &str)> {
+        abi.iter()
+            .filter(|item| item["type"] == "function")
+            .map(|item| {
+                (
+                    item["name"].as_str().unwrap(),
+                    item["stateMutability"].as_str().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    let abi = build_actor_abi("actor/tests/publication");
     let full = abi("ProjectedCounter");
     assert_eq!(full, abi("DeclaredCounter"));
     assert_eq!(full, abi("FunctionCounter"));
