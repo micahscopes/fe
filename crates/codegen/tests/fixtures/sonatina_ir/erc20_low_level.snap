@@ -218,7 +218,15 @@ func private %cast__gf0ab(v0.i256) -> i256 {
         return v0;
 }
 
-func private %cast__g5f1e(v0.i256) -> i256 {
+func private %core__lib__ptr__cast__g5f1e_cf91(v0.i256) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        return v0;
+}
+
+func private %core__lib__ptr__cast__g5f1e_d1ae(v0.i256) -> i256 {
     block0:
         jump block1;
 
@@ -666,7 +674,7 @@ func inline(always) private %mapping_slot__g67a8(v0.i256, v1.@layout_0) -> i256 
         call %impl_trait_Address__write_key v15 v1;
         v19.i256 = call %core__lib__num__impl_trait_S_bdb7__downcast_unchecked__g7548_3491 v4;
         v20.i256 = add v15 v19;
-        mstore v20 v0 i256;
+        call %mstore v20 v0;
         (v22.i256, v23.i1) = uaddo v4 32.i256;
         br v23 block6 block8;
 
@@ -712,7 +720,7 @@ func inline(always) private %mapping_slot__g7bf4(v0.i256, v1.@layout_2) -> i256 
         call %write_key__g7528 v15 v1;
         v19.i256 = call %core__lib__num__impl_trait_S_bdb7__downcast_unchecked__g7548_3491 v4;
         v20.i256 = add v15 v19;
-        mstore v20 v0 i256;
+        call %mstore v20 v0;
         (v22.i256, v23.i1) = uaddo v4 32.i256;
         br v23 block6 block8;
 
@@ -775,6 +783,16 @@ func private %impl_Erc20__mint(v0.i256, v1.@layout_0, v2.@layout_0, v3.i256) {
 
     block6:
         call %set__g5cd5 v0 v2 v17;
+        return;
+}
+
+func inline(always) private %mstore(v0.i256, v1.i256) {
+    block0:
+        jump block1;
+
+    block1:
+        v4.i256 = call %core__lib__ptr__cast__g5f1e_cf91 v0;
+        mstore v4 v1 i256;
         return;
 }
 
@@ -1157,7 +1175,7 @@ func private %store_word(v0.i256, v1.i256) {
         jump block1;
 
     block1:
-        v4.i256 = call %cast__g5f1e v0;
+        v4.i256 = call %core__lib__ptr__cast__g5f1e_d1ae v0;
         mstore v4 v1 i256;
         return;
 }
@@ -1272,7 +1290,7 @@ func inline(always) private %impl_trait_u256__write_key(v0.i256, v1.i256) {
         jump block1;
 
     block1:
-        mstore v0 v1 i256;
+        call %mstore v0 v1;
         return;
 }
 
