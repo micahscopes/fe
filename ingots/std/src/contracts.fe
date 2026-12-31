@@ -1,0 +1,32 @@
+//! Ordered descriptions of the methods, constructor and fallback of an explicit entry.
+
+use ingot::abi::Sol
+
+/// The same policy determines the entry check and its public description.
+pub trait EntryMode {
+    const PAYABLE: bool
+}
+
+pub struct Payable {}
+pub struct NonPayable {}
+pub struct View {}
+pub struct Pure {}
+
+impl EntryMode for Payable {
+    const PAYABLE: bool = true
+}
+impl EntryMode for NonPayable {
+    const PAYABLE: bool = false
+}
+impl EntryMode for View {
+    const PAYABLE: bool = false
+}
+impl EntryMode for Pure {
+    const PAYABLE: bool = false
+}
+
+/// A public entry names its request and the policy checked at the call site.
+/// Constructor arguments and fallback have no runtime selector.
+pub struct Method<M: core::MsgVariant<Sol>, P: EntryMode> {}
+pub struct Constructor<Args, P: EntryMode> {}
+pub struct Fallback<P: EntryMode> {}

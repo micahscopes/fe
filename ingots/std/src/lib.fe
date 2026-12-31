@@ -1,6 +1,7 @@
 #![default_bounds()]
 
 pub use abi::{self, *}
+pub use contracts
 pub use evm
 pub use prelude
 pub use env

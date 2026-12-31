@@ -1772,44 +1772,12 @@ impl<'db> RecvArmView<'db> {
             };
         }
 
-        let assumptions = PredicateListId::empty_list(db);
-        let recv = self.recv(db);
-        let contract = recv.contract(db);
-
-        let variant_ty = self.variant_ty(db);
-        let selector_info = get_variant_selector_info(db, variant_ty, contract.scope());
-
-        let Some(msg_variant_trait) =
-            resolve_core_trait(db, contract.scope(), &["message", "MsgVariant"])
-        else {
-            return RecvArmAbiInfo {
-                is_fallback: false,
-                selector_value: selector_info.value,
-                selector_signature: selector_info.signature,
-                args_ty: variant_ty,
-                ret_ty: None,
-            };
-        };
-        let return_ident = IdentId::new(db, "Return".to_string());
-
-        let variant_ret_ty = if !variant_ty.has_invalid(db) && !abi.has_invalid(db) {
-            let inst = TraitInstId::new_simple(db, msg_variant_trait, vec![variant_ty, abi]);
-            let return_proj = TyId::assoc_ty(db, inst.trait_ref(db), return_ident);
-            normalize_ty(db, return_proj, contract.scope(), assumptions)
-        } else {
-            TyId::invalid(db, InvalidCause::Other)
-        };
-
-        let args_ty = variant_ty;
-        let ret_ty = (variant_ret_ty != TyId::unit(db)).then_some(variant_ret_ty);
-
-        RecvArmAbiInfo {
-            is_fallback: false,
-            selector_value: selector_info.value,
-            selector_signature: selector_info.signature,
-            args_ty,
-            ret_ty,
-        }
+        message_abi_info(
+            db,
+            self.recv(db).contract(db).scope(),
+            self.variant_ty(db),
+            abi,
+        )
     }
 
     pub(crate) fn borrows_fields(self, db: &'db dyn HirAnalysisDb) -> bool {
@@ -2253,6 +2221,84 @@ pub struct RecvArmAbiInfo<'db> {
 pub(crate) struct VariantSelectorInfo {
     pub(crate) value: Option<u32>,
     pub(crate) signature: Option<String>,
+}
+
+/// Resolve a root's explicit interface in the same scope as its signature.
+/// The entry order belongs to the product. Names on struct fields are
+/// optional documentation, so a generator can splice a tuple of entries.
+/// A spelling used to name an output object is never a type reference.
+pub fn manual_interface_type<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: Func<'db>,
+    ident: IdentId<'db>,
+) -> Option<TyId<'db>> {
+    use crate::analysis::name_resolution::{PathRes, resolve_path};
+
+    let scope = func.scope();
+    let path = PathId::from_ident(db, ident);
+    let resolved = resolve_path(db, path, scope, PredicateListId::empty_list(db), false).ok()?;
+    if !resolved.is_visible_from(db, scope) {
+        return None;
+    }
+    let ty = match resolved {
+        PathRes::Ty(ty) => ty,
+        PathRes::TyAlias(alias, ty, _)
+            if !alias.alias.generic_params(db).has_declared_params(db) =>
+        {
+            ty
+        }
+        _ => return None,
+    };
+    if ty.has_invalid(db) || ty.has_param(db) || ty.has_var(db) {
+        return None;
+    }
+    if ty.is_tuple(db) {
+        return Some(ty);
+    }
+    let record = variant_struct_from_ty(db, ty)?;
+    (!record.generic_params(db).has_declared_params(db)).then_some(ty)
+}
+
+/// The wire selector, parameter record and reply follow the checked message type.
+/// Both a receive arm and an explicitly published actor can name that same type.
+pub fn message_abi_info<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    variant_ty: TyId<'db>,
+    abi: TyId<'db>,
+) -> RecvArmAbiInfo<'db> {
+    let assumptions = PredicateListId::empty_list(db);
+    let selector_info = get_variant_selector_info(db, variant_ty, scope);
+
+    let Some(msg_variant_trait) = resolve_core_trait(db, scope, &["message", "MsgVariant"]) else {
+        return RecvArmAbiInfo {
+            is_fallback: false,
+            selector_value: selector_info.value,
+            selector_signature: selector_info.signature,
+            args_ty: variant_ty,
+            ret_ty: None,
+        };
+    };
+    let return_ident = IdentId::new(db, "Return".to_string());
+
+    let variant_ret_ty = if !variant_ty.has_invalid(db) && !abi.has_invalid(db) {
+        let inst = TraitInstId::new_simple(db, msg_variant_trait, vec![variant_ty, abi]);
+        let return_proj = TyId::assoc_ty(db, inst.trait_ref(db), return_ident);
+        normalize_ty(db, return_proj, scope, assumptions)
+    } else {
+        TyId::invalid(db, InvalidCause::Other)
+    };
+
+    let args_ty = variant_ty;
+    let ret_ty = (variant_ret_ty != TyId::unit(db)).then_some(variant_ret_ty);
+
+    RecvArmAbiInfo {
+        is_fallback: false,
+        selector_value: selector_info.value,
+        selector_signature: selector_info.signature,
+        args_ty,
+        ret_ty,
+    }
 }
 
 fn variant_struct_from_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<Struct<'db>> {

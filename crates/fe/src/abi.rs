@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use common::ingot::IngotKind;
 use driver::DriverDataBase;
 use hir::{
     analysis::ty::{
@@ -20,6 +21,7 @@ use hir::{
         Contract, FieldDefListId, Func, GenericParamOwner, Struct, Trait, scope_graph::ScopeId,
     },
 };
+use mir::runtime::ManualContractInterface;
 use serde::Serialize;
 use tiny_keccak::{Hasher, Keccak};
 
@@ -93,6 +95,27 @@ enum RecvArmAbiEmission {
     Skip(String),
 }
 
+/// Select the interface by the same object identity that selected the code.
+pub fn generate_object_abi<'db>(
+    db: &'db DriverDataBase,
+    declared: &mir::IngotContract<'db>,
+) -> Result<Option<AbiResult>, String> {
+    if let Some(contract) = declared.contract() {
+        return generate_contract_abi(db, contract).map(Some);
+    }
+    declared
+        .manual_interface(db)
+        .map_err(|err| err.to_string())?
+        .map(|surface| generate_manual_abi(db, surface))
+        .transpose()
+}
+
+#[derive(Clone, Copy)]
+enum Surface<'db> {
+    Contract(Contract<'db>),
+    Manual(ManualContractInterface<'db>),
+}
+
 /// Generate an Ethereum-compatible JSON ABI for `contract`.
 pub fn generate_contract_abi(
     db: &DriverDataBase,
@@ -106,26 +129,24 @@ pub fn generate_contract_abi(
             .into_iter()
             .map(NamedAbiParamDesc::into_param)
             .collect();
-        let state_mutability = if init.is_payable(db) {
-            "payable"
-        } else {
-            "nonpayable"
-        };
+        let state_mutability =
+            abi_ty::declaration_label(db, contract.scope(), init.is_payable(db), None)
+                .ok_or("could not describe the constructor in the selected ABI")?;
         entries.push(AbiEntry {
             entry_type: "constructor".to_string(),
             name: None,
             inputs: Some(inputs),
             outputs: None,
-            state_mutability: Some(state_mutability.to_string()),
+            state_mutability: Some(state_mutability),
             anonymous: None,
         });
     }
 
-    let sol_ty = resolve_sol_abi_ty(db, contract.scope(), PredicateListId::empty_list(db))
+    let abi_ty = resolve_sol_abi_ty(db, contract.scope(), PredicateListId::empty_list(db))
         .ok_or_else(|| "failed to resolve `std::abi::Sol`".to_string())?;
     for recv in contract.recv_views(db) {
         for arm_view in recv.arms(db) {
-            match recv_arm_to_abi_entry(db, arm_view, sol_ty) {
+            match recv_arm_to_abi_entry(db, arm_view, abi_ty) {
                 Ok(RecvArmAbiEmission::Emit(entry)) => entries.push(entry),
                 Ok(RecvArmAbiEmission::Skip(warning)) => warnings.push(warning),
                 Err(e) => return Err(e),
@@ -133,11 +154,130 @@ pub fn generate_contract_abi(
         }
     }
 
-    for struct_ in collect_contract_event_structs(db, contract, false) {
+    finish_abi(db, Surface::Contract(contract), entries, warnings)
+}
+
+/// An explicit publication is an ordered product of typed entries. Resolve
+/// the type constructors from the target library, never from user spellings.
+fn generate_manual_abi<'db>(
+    db: &'db DriverDataBase,
+    surface: ManualContractInterface<'db>,
+) -> Result<AbiResult, String> {
+    use hir::analysis::ty::provider::{RegisteredItemSpec, resolve_registered_item_ty};
+
+    let scope = surface.runtime.scope();
+    let abi = resolve_sol_abi_ty(db, scope, PredicateListId::empty_list(db))
+        .ok_or_else(|| "failed to resolve `std::abi::Sol`".to_string())?;
+    let item = |item_name: &'static str| {
+        resolve_registered_item_ty(
+            db,
+            scope,
+            RegisteredItemSpec {
+                ingot: IngotKind::Std,
+                module_path: &["contracts"],
+                item_name,
+            },
+        )
+        .map(|ty| ty.base_ty(db))
+        .ok_or_else(|| format!("missing std::contracts::{item_name}"))
+    };
+    let method = item("Method")?;
+    let constructor = item("Constructor")?;
+    let fallback = item("Fallback")?;
+
+    let mut entries = Vec::new();
+    let mut selectors = HashSet::new();
+    let mut has_constructor = false;
+    let mut has_fallback = false;
+    for field in surface.ty.field_types(db) {
+        let (role, args) = field.decompose_ty_app(db);
+        let invalid = || {
+            format!(
+                "invalid publication entry `{}` in `{}`",
+                field.pretty_print(db),
+                surface.ty.pretty_print(db)
+            )
+        };
+        let Some((&policy, payload)) = args.split_last() else {
+            return Err(invalid());
+        };
+        let mutability =
+            abi_ty::publication_label(db, scope, policy, role == method).ok_or_else(invalid)?;
+
+        if role == method
+            && let &[message] = payload
+        {
+            let info = hir::semantic::message_abi_info(db, scope, message, abi);
+            let selector = info.selector_value.ok_or_else(invalid)?;
+            if !selectors.insert(selector) {
+                return Err(format!(
+                    "duplicate published selector 0x{selector:08x} in `{}`",
+                    surface.ty.pretty_print(db)
+                ));
+            }
+            match message_to_abi_entry(db, info, mutability)? {
+                RecvArmAbiEmission::Emit(entry) => entries.push(entry),
+                // Every entry in an explicit publication is required. Silently
+                // omitting one would describe a different family of calls.
+                RecvArmAbiEmission::Skip(reason) => {
+                    return Err(format!(
+                        "cannot export the entire interface `{}`: {reason}",
+                        surface.ty.pretty_print(db)
+                    ));
+                }
+            }
+            continue;
+        }
+        let (entry_type, inputs) = if role == constructor
+            && let &[args] = payload
+        {
+            if has_constructor {
+                return Err("duplicate published constructor".into());
+            }
+            has_constructor = true;
+            let inputs = if args == TyId::unit(db) {
+                Vec::new()
+            } else {
+                let record = struct_from_ty(db, args).ok_or_else(invalid)?;
+                struct_ty_to_abi_param_descs(db, record, args, |_| None)?
+                    .into_iter()
+                    .map(NamedAbiParamDesc::into_param)
+                    .collect()
+            };
+            ("constructor", Some(inputs))
+        } else if role == fallback && payload.is_empty() {
+            if has_fallback {
+                return Err("duplicate published fallback".into());
+            }
+            has_fallback = true;
+            ("fallback", None)
+        } else {
+            return Err(invalid());
+        };
+        entries.push(AbiEntry {
+            entry_type: entry_type.to_string(),
+            name: None,
+            inputs,
+            outputs: None,
+            state_mutability: Some(mutability),
+            anonymous: None,
+        });
+    }
+
+    finish_abi(db, Surface::Manual(surface), entries, Vec::new())
+}
+
+fn finish_abi(
+    db: &DriverDataBase,
+    surface: Surface<'_>,
+    mut entries: Vec<AbiEntry>,
+    warnings: Vec<String>,
+) -> Result<AbiResult, String> {
+    for struct_ in collect_event_structs(db, surface, false) {
         entries.push(event_struct_to_abi_entry(db, struct_)?);
     }
 
-    for struct_ in collect_contract_event_structs(db, contract, true) {
+    for struct_ in collect_event_structs(db, surface, true) {
         let mut entry = event_struct_to_abi_entry(db, struct_)?;
         entry.entry_type = "error".to_string();
         entry.anonymous = None;
@@ -170,27 +310,40 @@ pub fn generate_contract_abi(
 fn recv_arm_to_abi_entry(
     db: &DriverDataBase,
     arm_view: hir::semantic::RecvArmView<'_>,
-    sol_ty: TyId<'_>,
+    abi_ty: TyId<'_>,
 ) -> Result<RecvArmAbiEmission, String> {
     let arm = arm_view
         .arm(db)
         .ok_or_else(|| "missing recv arm during ABI generation".to_string())?;
-    if arm_view.is_fallback(db) {
+    let named = !arm_view.is_fallback(db);
+    let effects = named.then(|| arm_view.effective_effect_requirements(db).as_slice());
+    let label = abi_ty::declaration_label(
+        db,
+        arm_view.contract(db).scope(),
+        arm.is_payable(db),
+        effects,
+    )
+    .ok_or("could not describe the receiver in the selected ABI")?;
+    if !named {
         return Ok(RecvArmAbiEmission::Emit(AbiEntry {
             entry_type: "fallback".to_string(),
             name: None,
             inputs: None,
             outputs: None,
-            state_mutability: Some(if arm.is_payable(db) {
-                "payable".to_string()
-            } else {
-                "nonpayable".to_string()
-            }),
+            state_mutability: Some(label),
             anonymous: None,
         }));
     }
 
-    let variant_ty = arm_view.variant_ty(db);
+    message_to_abi_entry(db, arm_view.abi_info(db, abi_ty), label)
+}
+
+fn message_to_abi_entry(
+    db: &DriverDataBase,
+    abi_info: hir::semantic::RecvArmAbiInfo<'_>,
+    mutability: String,
+) -> Result<RecvArmAbiEmission, String> {
+    let variant_ty = abi_info.args_ty;
     let variant_struct = struct_from_ty(db, variant_ty).ok_or_else(|| {
         format!(
             "recv arm type `{}` is not a struct",
@@ -206,7 +359,6 @@ fn recv_arm_to_abi_entry(
             "skipping recv arm `{variant_name}`: ABI shape is not compiler-known for manual `MsgVariant` impls; only `msg`-generated variants are emitted"
         )));
     }
-    let abi_info = arm_view.abi_info(db, sol_ty);
     let Some(selector_signature) = abi_info.selector_signature.as_deref() else {
         return Ok(RecvArmAbiEmission::Skip(format!(
             "skipping recv arm `{variant_name}`: selector signature is unknown; \
@@ -257,7 +409,7 @@ fn recv_arm_to_abi_entry(
                 .collect(),
         ),
         outputs: Some(outputs),
-        state_mutability: Some(derive_state_mutability(db, arm_view)),
+        state_mutability: Some(mutability),
         anonymous: None,
     }))
 }
@@ -290,26 +442,29 @@ fn event_struct_to_abi_entry(db: &DriverDataBase, struct_: Struct<'_>) -> Result
     })
 }
 
-fn collect_contract_event_structs<'db>(
+fn collect_event_structs<'db>(
     db: &'db DriverDataBase,
-    contract: hir::hir_def::Contract<'db>,
+    surface: Surface<'db>,
     errors: bool,
 ) -> Vec<Struct<'db>> {
     let mut events = Vec::new();
     let mut seen = HashSet::new();
     let mut visited_funcs = HashSet::new();
-    let emit_traits = resolve_event_emit_traits(db, contract.scope());
+    let scope = match surface {
+        Surface::Contract(contract) => contract.scope(),
+        Surface::Manual(roots) => roots.runtime.scope(),
+    };
+    let emit_traits = resolve_event_emit_traits(db, scope);
     let error_func = hir::analysis::ty::corelib::resolve_lib_func_path(
         db,
-        contract.scope(),
+        scope,
         "std::evm::effects::revert_error",
     );
 
-    if contract.init(db).is_some() {
-        let (_, typed_body) = hir::analysis::ty::ty_check::check_contract_init_body(db, contract);
+    let mut collect = |body: &hir::analysis::ty::ty_check::TypedBody<'db>| {
         collect_typed_body_event_structs(
             db,
-            typed_body,
+            body,
             &emit_traits,
             errors,
             error_func,
@@ -317,29 +472,32 @@ fn collect_contract_event_structs<'db>(
             &mut seen,
             &mut visited_funcs,
         );
-    }
-
-    for recv in contract.recv_views(db) {
-        for arm in recv.arms(db) {
-            let (_, typed_body) = hir::analysis::ty::ty_check::check_contract_recv_arm_body(
-                db,
-                contract,
-                recv.index(db),
-                arm.index(db),
-            );
-            collect_typed_body_event_structs(
-                db,
-                typed_body,
-                &emit_traits,
-                errors,
-                error_func,
-                &mut events,
-                &mut seen,
-                &mut visited_funcs,
-            );
+    };
+    match surface {
+        Surface::Contract(contract) => {
+            if contract.init(db).is_some() {
+                let (_, body) = hir::analysis::ty::ty_check::check_contract_init_body(db, contract);
+                collect(body);
+            }
+            for recv in contract.recv_views(db) {
+                for arm in recv.arms(db) {
+                    let (_, body) = hir::analysis::ty::ty_check::check_contract_recv_arm_body(
+                        db,
+                        contract,
+                        recv.index(db),
+                        arm.index(db),
+                    );
+                    collect(body);
+                }
+            }
+        }
+        Surface::Manual(roots) => {
+            for func in [roots.init, roots.runtime] {
+                let (_, body) = check_body(db, BodyOwner::func(db, func));
+                collect(&body);
+            }
         }
     }
-
     events
 }
 
@@ -739,28 +897,6 @@ fn selector_for_signature(signature: &str) -> u32 {
     u32::from_be_bytes([output[0], output[1], output[2], output[3]])
 }
 
-/// Derive ABI state mutability from the effective recv-arm effect requirement set.
-fn derive_state_mutability(
-    db: &DriverDataBase,
-    arm_view: hir::semantic::RecvArmView<'_>,
-) -> String {
-    let arm = arm_view
-        .arm(db)
-        .expect("recv arm should exist during ABI generation");
-    if arm.is_payable(db) {
-        return "payable".to_string();
-    }
-
-    let effects = arm_view.effective_effect_requirements(db);
-    if effects.is_empty() {
-        "pure".to_string()
-    } else if effects.iter().any(|effect| effect.is_mut) {
-        "nonpayable".to_string()
-    } else {
-        "view".to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,6 +931,208 @@ mod tests {
     fn abi_entries(code: &str, contract_name: &str) -> Vec<Value> {
         let abi = generate_test_abi(code, contract_name).expect("generate abi");
         serde_json::from_str(&abi).expect("parse abi json")
+    }
+
+    #[test]
+    fn manual_publication_tracks_both_roots_and_their_message_types() {
+        const READER: &str =
+            include_str!("../tests/fixtures/cli_output/emit_abi/manual/src/lib.fe");
+        let temp = tempfile::tempdir().unwrap();
+        let url = url::Url::from_file_path(temp.path().join("test.fe")).unwrap();
+        let mut db = DriverDataBase::default();
+        // Reuse one database so that changing or withdrawing the declaration
+        // also checks that an earlier interface cannot be reused by name.
+        let mut render = |source: String| -> Result<Option<String>, String> {
+            let file = db.workspace().update(&mut db, url.clone(), source);
+            let ingot = db.top_mod(file).ingot(&db);
+            let chain = mir::ingot_contracts(&db, ingot)
+                .iter()
+                .find(|item| item.name == "Chain")
+                .unwrap();
+            Ok(generate_object_abi(&db, chain)?.map(|abi| abi.json))
+        };
+        let initial = render(READER.into()).unwrap().unwrap();
+        let entries: Vec<Value> = serde_json::from_str(&initial).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[0],
+            serde_json::json!({"type":"constructor","inputs":[],"stateMutability":"nonpayable"})
+        );
+        assert_eq!(
+            entries[1],
+            serde_json::json!({
+                "type":"function", "name":"height", "inputs":[],
+                "outputs":[{"name":"", "type":"uint256"}], "stateMutability":"view"
+            })
+        );
+        assert_eq!(
+            render(READER.replace("Chain, Reader", "Chain")).unwrap(),
+            None
+        );
+        let alias = READER.replace(
+            "contract_runtime(Chain, Reader)",
+            "contract_runtime(Chain, Other)",
+        );
+        assert_ne!(alias, READER);
+        assert_eq!(
+            render(format!("{alias}\ntype Other = Reader\n")).unwrap(),
+            Some(initial.clone())
+        );
+        let (before, record) = READER.split_once("pub struct Reader").unwrap();
+        let (_, after) = record.split_once('}').unwrap();
+        let tuple = format!(
+            "{before}pub type Reader = (Constructor<(), NonPayable>, Method<Read::Height, View>){after}"
+        );
+        assert_eq!(render(tuple.clone()).unwrap(), Some(initial.clone()));
+        let reversed = format!(
+            "{before}pub type Reader = (Method<Read::Height, View>, Constructor<(), NonPayable>){after}"
+        );
+        let reversed: Vec<Value> =
+            serde_json::from_str(&render(reversed).unwrap().unwrap()).unwrap();
+        assert!(reversed.iter().eq(entries.iter().rev()));
+        let pure = tuple
+            .replace("::Height, View>", "::Height, std::contracts::Pure>")
+            .replace("<View as EntryMode>", "<std::contracts::Pure as EntryMode>")
+            .replace("let height = evm.block_number()", "let height: u256 = 17");
+        let expected = initial.replace(r#""view""#, r#""pure""#);
+        assert_ne!(expected, initial);
+        assert_eq!(render(pure).unwrap(), Some(expected));
+        for (source, message) in [
+            (
+                READER.replace(r#"sol("height()")"#, "0x12345678"),
+                "selector signature is unknown",
+            ),
+            (
+                tuple.replace("Constructor<(), NonPayable>", "Constructor<(), View>"),
+                "invalid publication entry",
+            ),
+            (
+                tuple.replace(
+                    "Method<Read::Height, View>",
+                    "std::contracts::Fallback<View>",
+                ),
+                "invalid publication entry",
+            ),
+            (
+                tuple.replace("Method<Read::Height, View>", "Constructor<(), NonPayable>"),
+                "duplicate published constructor",
+            ),
+            (
+                tuple.replace(
+                    "Constructor<(), NonPayable>, Method<Read::Height, View>",
+                    "std::contracts::Fallback<NonPayable>, std::contracts::Fallback<NonPayable>",
+                ),
+                "duplicate published fallback",
+            ),
+            (
+                READER
+                    .replace("height()", "height(uint32)")
+                    .replace("Height {}", "Height { at: u64 }"),
+                "does not match semantic ABI type",
+            ),
+            (
+                tuple.replace("type Reader =", "type Reader<T> ="),
+                "non-generic interface",
+            ),
+            (
+                tuple.replace("Method<Read::Height, View>", "u32"),
+                "invalid publication entry",
+            ),
+            (READER.replacen("Chain, Reader", "Chain", 1), "both roots"),
+            (format!("{alias}\nstruct Other {{}}\n"), "both roots"),
+            (alias, "visible, non-generic interface struct"),
+            (
+                READER.replace("Chain, Reader", "Chain, u32"),
+                "visible, non-generic interface struct",
+            ),
+            (
+                READER.replace("height: Method", "height: u32, extra: Method"),
+                "invalid publication entry",
+            ),
+            (
+                READER.replace(
+                    "height: Method",
+                    "copy: Method<Read::Height, View>, height: Method",
+                ),
+                "duplicate published selector",
+            ),
+        ] {
+            let err = render(source).unwrap_err();
+            assert!(err.contains(message), "{err}");
+        }
+        let changed = render(READER.replace("height()", "number()"))
+            .unwrap()
+            .unwrap();
+        assert!(changed.contains("\"number\""));
+        assert!(!changed.contains("\"height\""));
+        assert_eq!(render(READER.into()).unwrap(), Some(initial));
+    }
+
+    #[test]
+    fn manual_interface_includes_events_and_errors_from_its_own_roots() {
+        let code = r#"
+use core::contracts::ContractHost
+use std::contracts::{Constructor, Fallback, NonPayable}
+use std::evm::{Ctx, Evm, Log, revert_error}
+
+#[event]
+struct Installed {
+    #[indexed]
+    channel: u256,
+}
+
+#[error]
+struct Missing { key: u256 }
+
+#[error]
+struct Unused {}
+
+pub struct Events {
+    creation: Constructor<(), NonPayable>,
+    otherwise: Fallback<NonPayable>,
+}
+
+#[contract_init(EventsOnly, Events)]
+fn install() uses (evm: mut Evm) {
+    if evm.value().as_wei() != 0 { evm.abort() }
+    evm.emit(Installed { channel: 1 })
+    evm.create_contract(dispatch)
+}
+
+#[contract_runtime(EventsOnly, Events)]
+fn dispatch() uses (evm: mut Evm) {
+    if evm.value().as_wei() != 0 { evm.abort() }
+    fail()
+}
+
+fn fail() { revert_error(Missing { key: 7 }) }
+
+#[contract_runtime(Other)]
+fn other() { revert_error(Unused {}) }
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = DriverDataBase::default();
+        let url = url::Url::from_file_path(dir.path().join("events.fe")).unwrap();
+        let file = db.workspace().touch(&mut db, url, Some(code.into()));
+        let diags = db.run_on_top_mod(db.top_mod(file));
+        assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+        let ingot = db.top_mod(file).ingot(&db);
+        let contract = mir::ingot_contracts(&db, ingot)
+            .iter()
+            .find(|item| item.name == "EventsOnly")
+            .unwrap();
+        let abi = generate_object_abi(&db, contract).unwrap().unwrap();
+        let entries: Vec<Value> = serde_json::from_str(&abi.json).unwrap();
+        assert_eq!(entries.len(), 4, "{entries:?}");
+        assert_eq!(
+            entries[1],
+            serde_json::json!({"type":"fallback","stateMutability":"nonpayable"})
+        );
+        assert_eq!(entries[2]["type"], "event");
+        assert_eq!(entries[2]["name"], "Installed");
+        assert_eq!(entries[2]["inputs"][0]["indexed"], true);
+        assert_eq!(entries[3]["type"], "error");
+        assert_eq!(entries[3]["name"], "Missing");
     }
 
     #[test]

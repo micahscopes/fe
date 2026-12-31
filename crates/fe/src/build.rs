@@ -899,7 +899,7 @@ fn build_directory(
                 &out_dir,
                 None,
                 None,
-                true,
+                None,
                 report_dir.as_ref(),
             )
             .had_errors
@@ -1019,7 +1019,7 @@ fn build_workspace(
                 &out_dir,
                 None,
                 Some(member.name.as_str()),
-                true,
+                None,
                 report_dir.as_ref(),
             )
             .had_errors;
@@ -1105,7 +1105,7 @@ fn build_workspace(
                     &out_dir,
                     workspace_member_ir_out_dir(emit, &out_dir, matches[0].name.as_str()),
                     Some(matches[0].name.as_str()),
-                    true,
+                    None,
                     report_dir.as_ref(),
                 );
                 return summary.had_errors;
@@ -1141,6 +1141,13 @@ fn build_workspace(
     }
 
     let mut had_errors = false;
+    // An ABI-only build can contain several objects with a shared name as
+    // long as at most one of them writes an ABI. Resolve ownership up front.
+    let workspace_abis = abi_artifact_names_by_member
+        .iter()
+        .flat_map(|(_, names)| names)
+        .map(|name| sanitize_filename(name).to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
     let mut any_contracts = false;
     for (member, contract_names) in contract_names_by_member {
         if contract_names.is_empty() {
@@ -1161,7 +1168,7 @@ fn build_workspace(
             &out_dir,
             workspace_member_ir_out_dir(emit, &out_dir, member.name.as_str()),
             Some(member.name.as_str()),
-            true,
+            Some(&workspace_abis),
             report_dir.as_ref(),
         );
         had_errors |= summary.had_errors;
@@ -1379,7 +1386,7 @@ fn build_ingot_url(
     out_dir: &Utf8Path,
     ir_out_dir: Option<Utf8PathBuf>,
     ir_file_stem: Option<&str>,
-    missing_contract_is_error: bool,
+    workspace_abis: Option<&BTreeSet<String>>,
     report_dir: Option<&Utf8PathBuf>,
 ) -> BuildSummary {
     let Some(ingot) = db.workspace().containing_ingot(db, ingot_url.clone()) else {
@@ -1446,7 +1453,7 @@ fn build_ingot_url(
         out_dir,
         ir_out_dir.as_ref().map_or(out_dir, Utf8PathBuf::as_path),
         ir_file_stem.as_str(),
-        missing_contract_is_error,
+        workspace_abis,
         report_dir,
     )
 }
@@ -1462,7 +1469,7 @@ fn build_ingot(
     out_dir: &Utf8Path,
     ir_out_dir: &Utf8Path,
     ir_file_stem: &str,
-    missing_contract_is_error: bool,
+    workspace_abis: Option<&BTreeSet<String>>,
     report_dir: Option<&Utf8PathBuf>,
 ) -> BuildSummary {
     let contract_names = match collect_ingot_contract_names(db, ingot) {
@@ -1511,13 +1518,7 @@ fn build_ingot(
         return BuildSummary { had_errors: true };
     }
 
-    let names_to_build = match resolve_names_to_build(
-        db,
-        ingot,
-        contract_names,
-        contract,
-        missing_contract_is_error,
-    ) {
+    let names_to_build = match resolve_names_to_build(db, ingot, contract_names, contract, true) {
         Ok(names) => names,
         Err(summary) => return summary,
     };
@@ -1593,7 +1594,14 @@ fn build_ingot(
     }
 
     if emit.abi {
-        had_errors |= write_abi_artifacts(db, ingot, &names_to_build, out_dir, report_dir);
+        had_errors |= write_abi_artifacts(
+            db,
+            ingot,
+            &names_to_build,
+            out_dir,
+            report_dir,
+            workspace_abis,
+        );
     }
 
     if emit.metadata {
@@ -1776,8 +1784,14 @@ fn build_top_mod(
     }
 
     if emit.abi {
-        had_errors |=
-            write_abi_artifacts(db, top_mod.ingot(db), &names_to_build, out_dir, report_dir);
+        had_errors |= write_abi_artifacts(
+            db,
+            top_mod.ingot(db),
+            &names_to_build,
+            out_dir,
+            report_dir,
+            None,
+        );
     }
 
     if emit.metadata {
@@ -2027,10 +2041,7 @@ fn collect_ingot_abi_artifact_names(
 ) -> Result<Vec<String>, String> {
     let mut names = BTreeSet::new();
     for declared in mir::ingot_contracts(db, ingot) {
-        let Some(contract) = declared.contract() else {
-            continue;
-        };
-        if crate::abi::generate_contract_abi(db, contract)?.entry_count > 0 {
+        if crate::abi::generate_object_abi(db, declared)?.is_some_and(|abi| abi.entry_count > 0) {
             names.insert(declared.name.clone());
         }
     }
@@ -2136,53 +2147,57 @@ fn write_abi_artifacts(
     names_to_build: &[String],
     out_dir: &Utf8Path,
     report_dir: Option<&Utf8Path>,
+    workspace_abis: Option<&BTreeSet<String>>,
 ) -> bool {
     let mut had_errors = false;
     let contracts = mir::ingot_contracts(db, ingot);
     for name in names_to_build {
-        // Manual contract roots and `main` have no ABI.
-        let Some(contract) = contracts
-            .iter()
-            .find(|candidate| candidate.name == *name)
-            .and_then(|candidate| candidate.contract())
-        else {
+        let Some(declared) = contracts.iter().find(|candidate| candidate.name == *name) else {
             continue;
         };
-        match crate::abi::generate_contract_abi(db, contract) {
-            Ok(result) => {
+        let json = match crate::abi::generate_object_abi(db, declared) {
+            Ok(Some(result)) => {
                 for warning in &result.warnings {
                     eprintln!("Warning: {warning}");
                 }
-                let base = sanitize_filename(name);
-                let abi_path = out_dir.join(format!("{base}.abi.json"));
-                let report_path = report_dir.map(|dir| dir.join(format!("{base}.abi.json")));
-                if result.entry_count == 0 {
-                    if let Err(err) = remove_file_if_exists(&abi_path) {
-                        eprintln!("Error: Failed to remove stale ABI: {err}");
-                        had_errors = true;
-                    }
-                    if let Some(path) = report_path.as_ref()
-                        && let Err(err) = remove_file_if_exists(path)
-                    {
-                        eprintln!("Error: Failed to remove stale ABI from report dir: {err}");
-                        had_errors = true;
-                    }
-                    continue;
-                }
-                if let Err(err) = fs::write(abi_path.as_std_path(), &result.json) {
-                    eprintln!("Error: Failed to write ABI: {err}");
-                    had_errors = true;
-                } else {
-                    if let Some(path) = report_path.as_ref() {
-                        let _ = fs::write(path.as_std_path(), &result.json);
-                    }
-                    println!("Wrote {out_dir}/{base}.abi.json");
-                }
+                (result.entry_count > 0).then_some(result.json)
             }
+            Ok(None) => None,
             Err(err) => {
                 eprintln!("Error: Failed to generate ABI for {name}: {err}");
                 had_errors = true;
+                continue;
             }
+        };
+
+        let base = sanitize_filename(name);
+        let abi_path = out_dir.join(format!("{base}.abi.json"));
+        let report_path = report_dir.map(|dir| dir.join(format!("{base}.abi.json")));
+        let Some(json) = json else {
+            // Another member may publish this name in the shared directory.
+            // Each member has its own report directory.
+            if !workspace_abis.is_some_and(|keys| keys.contains(&base.to_ascii_lowercase()))
+                && let Err(err) = remove_file_if_exists(&abi_path)
+            {
+                eprintln!("Error: Failed to remove stale ABI: {err}");
+                had_errors = true;
+            }
+            if let Some(path) = report_path.as_ref()
+                && let Err(err) = remove_file_if_exists(path)
+            {
+                eprintln!("Error: Failed to remove stale ABI from report dir: {err}");
+                had_errors = true;
+            }
+            continue;
+        };
+        if let Err(err) = fs::write(abi_path.as_std_path(), &json) {
+            eprintln!("Error: Failed to write ABI: {err}");
+            had_errors = true;
+        } else {
+            if let Some(path) = report_path.as_ref() {
+                let _ = fs::write(path.as_std_path(), &json);
+            }
+            println!("Wrote {out_dir}/{base}.abi.json");
         }
     }
     had_errors
@@ -2500,10 +2515,7 @@ fn write_metadata_artifacts(
             continue;
         };
 
-        let abi_value = match declared
-            .contract()
-            .map(|contract| crate::abi::generate_contract_abi(db, contract))
-        {
+        let abi_value = match crate::abi::generate_object_abi(db, declared).transpose() {
             Some(Ok(result)) => {
                 for warning in &result.warnings {
                     eprintln!("Warning: {warning}");
@@ -2938,8 +2950,14 @@ mod tests {
         fs::create_dir_all(report_dir.as_std_path()).expect("create report dir");
 
         let names = vec!["Foo".to_string()];
-        let had_errors =
-            write_abi_artifacts(&db, top_mod.ingot(&db), &names, &out_dir, Some(&report_dir));
+        let had_errors = write_abi_artifacts(
+            &db,
+            top_mod.ingot(&db),
+            &names,
+            &out_dir,
+            Some(&report_dir),
+            None,
+        );
         assert!(!had_errors, "unexpected ABI write error");
 
         let out_abi = out_dir.join("Foo.abi.json");
@@ -2988,6 +3006,7 @@ mod tests {
             &names,
             &out_dir,
             Some(&report_dir),
+            None,
         );
         assert!(!had_errors, "unexpected ABI write error");
         assert!(out_dir.join("Foo.abi.json").exists(), "missing output ABI");
@@ -3022,6 +3041,7 @@ pub contract Foo {
             &names,
             &out_dir,
             Some(&report_dir),
+            None,
         );
         assert!(!had_errors, "unexpected ABI cleanup error");
         assert!(
