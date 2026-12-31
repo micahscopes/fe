@@ -1,0 +1,8 @@
+[ingot]
+name = "wide_calldata"
+version = "0.1.0"
+
+[dependencies]
+actor_sol = { path = "../../../ingots/actor_sol" }
+actor = { path = "../../../ingots/actor" }
+abi = { path = "../../../ingots/abi" }

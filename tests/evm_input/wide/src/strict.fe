@@ -1,0 +1,3 @@
+use ingot::Publish
+
+pub mod entry with (Publish<true>)

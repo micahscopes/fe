@@ -1,0 +1,72 @@
+use core::meta::{Code, Expr, Generate, Item, Uses, ident_of}
+use core::reflect::Reflect
+use counter::{Count, Counter, State}
+use actor_sol::publication::{Payment, expose, publish}
+
+struct Publish {}
+
+impl Generate for Publish {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let read: Code<Uses> = quote uses { state }
+        let write: Code<Uses> = quote uses { mut state }
+        let wire = ident_of("Wire")
+        let target: Code<Expr> = quote { Counter {} }
+        let (methods, arms) = publish(
+            Count::Family,
+            wire,
+            target,
+            [
+                expose(Count::Add, "Add", "add(uint32)", write, Payment::Accept),
+                expose(Count::Get, "Get", "get()", read, Payment::Accept),
+                expose(
+                    Count::Mix,
+                    "Mix",
+                    "mix(uint32,uint32,uint32)",
+                    write,
+                    Payment::Reject,
+                ),
+                expose(
+                    Count::Forget,
+                    "Forget",
+                    "forget(bool)",
+                    read,
+                    Payment::Reject,
+                ),
+                expose(Count::Zero, "Zero", "zero()", read, Payment::Reject),
+                expose(
+                    Count::Overflow,
+                    "Overflow",
+                    "overflow(uint32)",
+                    write,
+                    Payment::Reject,
+                ),
+            ],
+        )
+        quote {
+            pub msg ${wire} {
+                ${..methods},
+            }
+
+            pub contract ProjectedCounter {
+                mut state: State,
+
+                init()
+                uses (mut state)
+                {
+                    state.value = 10
+                    state.marker = 97
+                }
+
+                recv {
+                    ${..arms}
+                    _ uses (mut state) {
+                        state.marker += 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Emit both declarations from the same traversal of Count::Family.
+pub mod published with (Publish)

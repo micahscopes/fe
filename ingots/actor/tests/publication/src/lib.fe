@@ -1,0 +1,62 @@
+use actor::direct
+use counter::{Count, Counter, State}
+use std::abi::sol
+
+// The handwritten wire interface is an independent check on the generated one.
+pub msg Calls {
+    #[selector = sol("add(uint32)")]
+    Add { delta: u32 } -> u32,
+    #[selector = sol("get()")]
+    Get {} -> u32,
+    #[selector = sol("mix(uint32,uint32,uint32)")]
+    Mix { a: u32, b: u32, c: u32 } -> u32,
+    #[selector = sol("forget(bool)")]
+    Forget { ignored: bool },
+    #[selector = sol("zero()")]
+    Zero {} -> (u32, u32),
+    #[selector = sol("overflow(uint32)")]
+    Overflow { delta: u32 } -> u32,
+}
+
+pub contract DeclaredCounter {
+    mut state: State,
+
+    init()
+    uses (mut state)
+    {
+        state.value = 10
+        state.marker = 97
+    }
+
+    recv {
+        #[payable]
+        Calls::Add { delta } -> u32 uses (mut state) {
+            var target = Counter {}
+            direct(mut target, Count::Add { delta })
+        }
+        #[payable]
+        Calls::Get {} -> u32 uses (state) {
+            var target = Counter {}
+            direct(mut target, Count::Get {})
+        }
+        Calls::Mix { a, b, c } -> u32 uses (mut state) {
+            var target = Counter {}
+            direct(mut target, Count::Mix { a, b, c })
+        }
+        Calls::Forget { ignored } uses (state) {
+            var target = Counter {}
+            direct(mut target, Count::Forget { ignored })
+        }
+        Calls::Zero {} -> (u32, u32) uses (state) {
+            var target = Counter {}
+            direct(mut target, Count::Zero {})
+        }
+        Calls::Overflow { delta } -> u32 uses (mut state) {
+            var target = Counter {}
+            direct(mut target, Count::Overflow { delta })
+        }
+        _ uses (mut state) {
+            state.marker += 1
+        }
+    }
+}

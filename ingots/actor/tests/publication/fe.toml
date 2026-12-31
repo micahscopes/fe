@@ -1,0 +1,8 @@
+[ingot]
+name = "publication"
+version = "0.1.0"
+
+[dependencies]
+actor_sol = { path = "../../../actor_sol" }
+actor = { path = "../.." }
+counter = { path = "../counter" }

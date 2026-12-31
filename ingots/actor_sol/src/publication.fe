@@ -1,0 +1,191 @@
+use actor::{Request, direct, fold_requests}
+use core::meta::{
+    Code,
+    DiagSite,
+    Expr,
+    Fields,
+    Ident,
+    Init,
+    MsgVariants,
+    ParamBinding,
+    PatFields,
+    RecvArms,
+    Stmts,
+    Uses,
+    append,
+    bind_param,
+    construct,
+    empty,
+    fail,
+    ident_of,
+    init,
+    string_literal,
+}
+use core::reflect::{
+    Reflect,
+    TypeKind,
+    all_fields_visible,
+    field,
+    field_count,
+    field_name,
+    field_ty,
+    kind_of,
+    type_eq,
+}
+use std::abi::sol
+
+/// Whether a call to this operation may transfer value.
+pub enum Payment {
+    Reject,
+    Accept,
+}
+impl Copy for Payment {}
+
+/// A request paired with its wire name, signature, effects, payment rule and checks.
+pub type Entry = (Type, Ident, Code<Expr>, Code<Uses>, Payment, Code<Stmts>)
+
+/// Describe a public operation. Its request type supplies the fields and reply.
+pub fn expose<const N: usize, const S: usize>(
+    _ request: Type,
+    _ name: [u8; N],
+    _ signature: [u8; S],
+    _ access: Code<Uses>,
+    _ payment: Payment,
+) -> Entry {
+    (request, ident_of(name), string_literal(signature, 0, S), access, payment, empty<Stmts>())
+}
+
+/// Restrict one published operation without changing the request family.
+pub fn require(_ entry: Entry, _ allowed: Code<Expr>) -> Entry {
+    let (request, name, signature, access, payment, checks) = entry
+    let guard: Code<Stmts> = quote stmts { assert(${allowed}) }
+    (request, name, signature, access, payment, append(checks, guard))
+}
+
+fn lookup<const N: usize>(_ request: Type, _ entries: [Entry; N]) -> Entry
+uses (Reflect)
+{
+    var found: Option<usize> = Option::None
+    for i in 0 .. N {
+        if type_eq(request, entries[i].0) {
+            if found.is_some() {
+                fail(DiagSite::Type(request), "a request has two wire entries")
+            }
+            found = Option::Some(i)
+        }
+    }
+    match found {
+        Option::Some(index) => entries[index],
+        Option::None => fail(DiagSite::Type(request), "a request has no wire entry"),
+    }
+}
+
+/// The message declarations and corresponding receiver arms, in family order.
+pub type Publication = (Code<MsgVariants>, Code<RecvArms>)
+
+/// Publish exactly the selected requests. Each needs one entry, in any order.
+/// An extra handler on the receiver never adds a public operation.
+pub fn publish<const N: usize>(
+    _ family: Type,
+    _ wire: Ident,
+    _ target: Code<Expr>,
+    _ entries: [Entry; N],
+) -> Publication
+uses (Reflect)
+{
+    if field_count(family) != N {
+        fail(DiagSite::Call, "expected one wire entry per request")
+    }
+    let start = (empty<MsgVariants>(), empty<RecvArms>())
+    fold_requests(
+        family,
+        start,
+        |output: Publication, request: Type| {
+            let (methods, arms) = output
+            let entry = lookup(request, entries)
+            let method = declare(entry)
+            let arm = bind(
+                (wire, target, entry),
+                0,
+                empty<PatFields>(),
+                empty<Init>(),
+            )
+            (append(methods, method), append(arms, arm))
+        },
+    )
+}
+
+fn declare(_ entry: Entry) -> Code<MsgVariants> uses (Reflect) {
+    let (request, name, signature, _, _, _) = entry
+    if kind_of(request) != TypeKind::Struct || !all_fields_visible(request) {
+        fail(
+            DiagSite::Type(request),
+            "expected a request record with visible fields",
+        )
+    }
+    var fields = empty<Fields>()
+    for i in 0 .. field_count(request) {
+        let f = field(request, i)
+        let label = field_name(f)
+        let ty = field_ty(f)
+        fields = append(fields, quote fields { ${label}: ${ty} })
+    }
+    quote msg_variants {
+        #[selector = sol(${signature})]
+        ${name} { ${..fields} } -> <${request} as Request>::Reply,
+    }
+}
+
+type Receiver = (Ident, Code<Expr>, Entry)
+
+// Each binding supplies the pattern and the value of the same declared field.
+fn bind(_ receiver: Receiver, _ i: usize, _ pattern: Code<PatFields>, _ args: Code<Init>) -> Code<
+    RecvArms,
+>
+uses (Reflect)
+{
+    let (wire, target, entry) = receiver
+    let (request, name, _, access, payment, checks) = entry
+    if i < field_count(request) {
+        let label = field_name(field(request, i))
+        return bind_param<RecvArms>(
+            label,
+            |arg: ParamBinding| {
+                let pat = arg.pattern()
+                let part: Code<PatFields> = quote pat_fields { ${label}: ${pat} }
+                bind(
+                    receiver,
+                    i + 1,
+                    append(pattern, part),
+                    append(args, init(arg.value())),
+                )
+            },
+        )
+    }
+    let input = construct(request, args)
+    let call: Code<
+        Expr,
+    > = quote { {
+        ${..checks}
+        var service = ${target}
+        direct(mut service, ${input})
+    } }
+    // Return the typed value. The host writes it after the arm has finished.
+    match payment {
+        Payment::Accept => quote recv_arms {
+            #[payable]
+            ${wire}::${name} { ${..pattern} } -> <${request} as Request>::Reply
+            uses (${..access})
+            {
+                ${call}
+            }
+        },
+        Payment::Reject => quote recv_arms {
+            ${wire}::${name} { ${..pattern} } -> <${request} as Request>::Reply
+            uses (${..access})
+            {
+                ${call}
+            }
+        },
+    }
+}

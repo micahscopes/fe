@@ -1,0 +1,140 @@
+use actor::{Handles, Request, direct, fold_requests}
+use abi::{SolDecode, SolEncode, SolError, encode_sol_return_to}
+use core::codec::{ByteCursor, ByteSeq, ByteSink}
+use core::marker::Droppable
+use core::meta::{
+    Arm,
+    Code,
+    Generate,
+    Item,
+    ParamBinding,
+    Stmts,
+    Uses,
+    append,
+    bind_locals,
+    empty,
+    ident_of,
+}
+use core::reflect::Reflect
+use core::result::Result
+
+pub use publication
+pub use reply::{self, ReplyBuffer, encode_reply}
+pub use word::{self, WordSink}
+
+/// Associates a request with its four-byte Solidity function selector.
+pub trait SolWire: Request + SolDecode {
+    const SELECTOR: u32
+}
+
+/// Unknown covers absent or unrecognized selectors. Malformed carries the decoder error.
+/// Reply carries an encoding error after the handler has run. Its state changes persist.
+pub enum DispatchError {
+    Unknown,
+    Malformed(SolError),
+    Reply(SolError),
+}
+
+/// Decode one selected request before giving its handler access to the actor.
+/// Encoding borrows the reply, so dispatch must be able to discard it afterward.
+pub fn dispatch_sol<M: SolWire, A: Handles<M>, S: ByteSeq + Droppable, K: ByteSink>(
+    _ target: mut A,
+    _ payload: own ByteCursor<S>,
+    _ sink: own K,
+) -> Result<DispatchError, K::Output>
+uses <A as Handles<M>>::E
+where M::Reply: SolEncode + Droppable
+{
+    let request = match <M as SolDecode>::decode_permissive(payload) {
+        Result::Ok(req) => req,
+        Result::Err(e) => {
+            sink.abort()
+            return Result::Err(DispatchError::Malformed(e))
+        },
+    }
+    let reply = direct(mut target, request)
+    match encode_sol_return_to(reply, sink) {
+        Result::Ok(out) => Result::Ok(out),
+        Result::Err(e) => Result::Err(DispatchError::Reply(e)),
+    }
+}
+
+fn select_request(_ requests: Type, _ args: [ParamBinding; 3]) -> Code<Stmts>
+uses (Reflect)
+{
+    let receiver = args[0].value()
+    let payload = args[1].value()
+    let reply = args[2].value()
+    let arms = fold_requests(
+        requests,
+        empty<Arm>(),
+        |arms: Code<Arm>, request: Type| {
+            append<Arm>(
+                arms,
+                quote {
+                <${request} as SolWire>::SELECTOR => {
+                    dispatch_sol<${request}, _, _, _>(mut ${receiver}, ${payload}, ${reply})
+                }
+            },
+            )
+        },
+    )
+    quote stmts {
+        let ${args[0].pattern()} = mut target
+        let ${args[1].pattern()} = rest
+        let ${args[2].pattern()} = sink
+        return match selector {
+            ${arms}
+            _ => {
+                (${payload}).abort()
+                (${reply}).abort()
+                Result::Err(DispatchError::Unknown)
+            }
+        }
+    }
+}
+
+/// Publish exactly the requested operations. Only the dynamic entry needs
+/// the effects of every selected handler.
+pub struct SolEndpoint<A, Requests> {}
+
+impl<A, Requests> Generate for SolEndpoint<A, Requests> {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let receiver_ty: Type = A
+        let effects = fold_requests(
+            Requests,
+            empty<Uses>(),
+            |rows: Code<Uses>, request: Type| {
+                append(
+                    rows,
+                    quote uses { <${receiver_ty} as Handles<${request}>>::E },
+                )
+            },
+        )
+        let labels = [ident_of("receiver"), ident_of("payload"), ident_of("reply")]
+        let body = bind_locals<3>(
+            labels,
+            |args: [ParamBinding; 3]| {
+                select_request(Requests, args)
+            },
+        )
+        quote {
+            pub fn enter<S: ByteSeq + Droppable, K: ?Droppable + ByteSink>(
+                _ target: mut ${receiver_ty},
+                _ input: own S,
+                _ sink: own K,
+            ) -> Result<DispatchError, K::Output>
+            uses (${..effects})
+            {
+                let (selector, rest) = match ByteCursor::new(input).read_be_u32() {
+                    Result::Ok(pair) => pair,
+                    Result::Err(_) => {
+                        sink.abort()
+                        return Result::Err(DispatchError::Unknown)
+                    },
+                }
+                ${..body}
+            }
+        }
+    }
+}
