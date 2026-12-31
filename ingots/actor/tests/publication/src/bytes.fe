@@ -66,7 +66,7 @@ impl Generate for Publish {
             pure(Tagged, "Tagged", "tagged(bytes,uint32)"),
             pure(Echo, "Echo", "echo(bytes)"),
         ]
-        let ((methods, arms), (handlers, cases)) = project(
+        let ((methods, arms), (signature, handlers, cases)) = project(
             Family,
             wire,
             Mirror,
@@ -86,13 +86,14 @@ impl Generate for Publish {
                 }
             }
 
+            pub type Surface = (${..signature})
             ${handlers}
-            #[contract_init(FunctionBytes)]
+            #[contract_init(FunctionBytes, Surface)]
             fn install() uses (evm: mut Evm) {
                 reject_value()
                 evm.create_contract(dispatch)
             }
-            #[contract_runtime(FunctionBytes)]
+            #[contract_runtime(FunctionBytes, Surface)]
             fn dispatch() uses (evm: mut Evm) {
                 match evm.runtime_selector<
                     Sol,
