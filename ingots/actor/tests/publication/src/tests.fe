@@ -1,0 +1,153 @@
+use ingot::{Calls, DeclaredCounter}
+use ingot::generate::published::ProjectedCounter
+use ingot::reads::published::ReadOnly
+use std::abi::sol
+use std::evm::{Call, Create, Ctx, Evm, encode_msg_calldata, wei}
+
+// Both callers use the handwritten message types, including for ProjectedCounter.
+fn exercise(_ addr: Address) uses (evm: mut Evm) {
+    let initial: u32 = evm.call(addr, gas: 100000, value: wei(1), message: Calls::Get {})
+    assert(initial == 10 && evm.balance(addr) == wei(1))
+
+    let mixed: u32 = evm
+        .call(
+            addr,
+            gas: 100000,
+            value: Wei::zero(),
+            message: Calls::Mix { a: 2, b: 7, c: 1 },
+        )
+    assert(mixed == 281)
+    let added: u32 = evm.call(
+            addr,
+            gas: 100000,
+            value: wei(7),
+            message: Calls::Add { delta: 3 },
+        )
+    assert(added == 284 && evm.balance(addr) == wei(8))
+
+    let mix = encode_msg_calldata(Calls::Mix { a: 2, b: 7, c: 1 })
+    let short = evm
+        .try_call_raw(
+            addr,
+            gas: 100000,
+            value: Wei::zero(),
+            args: mix.slice(offset: 0, len: 99),
+        )
+    assert(!short.success())
+    let paid = evm.try_call_raw(addr, gas: 100000, value: wei(1), args: mix.span())
+    assert(!paid.success() && evm.balance(addr) == wei(8))
+
+    // This handler writes 99 before it overflows. The previous value must survive.
+    let overflow = encode_msg_calldata(Calls::Overflow { delta: 0xffffffff })
+    let failed = evm.try_call_raw(
+            addr,
+            gas: 100000,
+            value: Wei::zero(),
+            args: overflow.span(),
+        )
+    assert(!failed.success())
+    let value: u32 = evm.call(
+            addr,
+            gas: 100000,
+            value: Wei::zero(),
+            message: Calls::Get {},
+        )
+    assert(value == 284)
+
+    let () = evm
+        .call(
+            addr,
+            gas: 100000,
+            value: Wei::zero(),
+            message: Calls::Forget { ignored: true },
+        )
+    let (n, marker) = evm.call(
+            addr,
+            gas: 100000,
+            value: Wei::zero(),
+            message: Calls::Zero {},
+        )
+    assert(n == 9 && marker == 97)
+}
+
+#[test(balance = 1000)]
+fn the_same_client_can_call_both_contracts() uses (evm: mut Evm) {
+    exercise(
+        evm.create2<DeclaredCounter>(value: Wei::zero(), args: (), salt: 0),
+    )
+    exercise(
+        evm.create2<ProjectedCounter>(value: Wei::zero(), args: (), salt: 1),
+    )
+}
+
+// A separate caller can read the public value. The marker is owner-only.
+msg Inspect {
+    #[selector = sol("inspect(address)")]
+    Visit { target: Address } -> u32,
+}
+
+pub contract Guest uses (call: mut Call) {
+    recv Inspect {
+        Visit { target } -> u32 uses (mut call) {
+            let public_value: u32 = call
+                .call(
+                    addr: target,
+                    gas: 100000,
+                    value: Wei::zero(),
+                    message: Calls::Get {},
+                )
+            let query = encode_msg_calldata(Calls::Zero {})
+            let private_read = call
+                .try_call_raw(
+                    addr: target,
+                    gas: 100000,
+                    value: Wei::zero(),
+                    args: query.span(),
+                )
+            assert(!private_read.success())
+            public_value
+        }
+    }
+}
+
+#[test]
+fn publication_and_caller_access_are_separate() uses (evm: mut Evm) {
+    let target = evm.create2<ReadOnly>(value: Wei::zero(), args: (), salt: 0)
+    let guest = evm.create2<Guest>(value: Wei::zero(), args: (), salt: 1)
+    let value: u32 = evm
+        .call(
+            addr: guest,
+            gas: 400000,
+            value: Wei::zero(),
+            message: Inspect::Visit { target },
+        )
+    assert(value == 10)
+
+    let (n, marker) = evm
+        .call(
+            addr: target,
+            gas: 100000,
+            value: Wei::zero(),
+            message: Calls::Zero {},
+        )
+    assert(n == 9 && marker == 97)
+
+    // Even the owner cannot invoke an operation missing from the published family.
+    let change = encode_msg_calldata(Calls::Add { delta: 3 })
+    let result = evm
+        .try_call_raw(
+            addr: target,
+            gas: 100000,
+            value: Wei::zero(),
+            args: change.span(),
+        )
+    assert(!result.success())
+    let current: u32 = evm
+        .call(
+            addr: target,
+            gas: 100000,
+            value: Wei::zero(),
+            message: Calls::Get {},
+        )
+    assert(current == 10)
+}

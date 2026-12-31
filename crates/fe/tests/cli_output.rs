@@ -924,6 +924,54 @@ pub contract Test {
 }
 
 #[test]
+fn test_cli_build_actor_publication_abi() {
+    fn methods(abi: &[Value]) -> Vec<&str> {
+        abi.iter()
+            .filter(|item| item["type"] == "function")
+            .map(|item| item["name"].as_str().unwrap())
+            .collect()
+    }
+
+    let example =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/actor/tests/publication");
+    let out = tempdir().unwrap();
+    let (output, status) = run_fe_main_in_dir(
+        &[
+            "build",
+            "--emit",
+            "abi",
+            "--out-dir",
+            out.path().to_str().unwrap(),
+            ".",
+        ],
+        &example,
+    );
+    assert_eq!(status, 0, "fe build failed:\n{output}");
+
+    let abi = |name: &str| -> Vec<Value> {
+        let file = out.path().join(format!("{name}.abi.json"));
+        serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+    };
+    let full = abi("ProjectedCounter");
+    assert_eq!(full, abi("DeclaredCounter"));
+    assert_eq!(
+        methods(&full),
+        ["add", "get", "mix", "forget", "zero", "overflow"]
+    );
+
+    // Returning a result must not add a state read to an otherwise pure arm.
+    let echoes = abi("ProjectedBytes");
+    assert_eq!(echoes, abi("DeclaredBytes"));
+    assert_eq!(methods(&echoes), ["echo", "tagged"]);
+    assert!(echoes.iter().all(|item| item["stateMutability"] == "pure"));
+
+    let reads = abi("ReadOnly");
+    assert_eq!(methods(&reads), ["get", "zero"]);
+    assert!(reads.iter().all(|item| item["type"] == "constructor"
+        || (item["type"] == "function" && item["stateMutability"] == "view")));
+}
+
+#[test]
 fn test_cli_build_emit_abi_writes_json_artifact() {
     let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/cli_output/emit_abi/abi_contract.fe");
@@ -4280,6 +4328,16 @@ fn test_actor_example(fixture: Fixture<&str>) {
     assert_ingot_tests_run(Path::new(fixture.path()).parent().unwrap());
 }
 
+#[test]
+fn test_actor_solidity_dispatch() {
+    assert_ingot_tests_run(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/actor_sol"));
+}
+
+#[test]
+fn test_solidity_codecs() {
+    assert_ingot_tests_run(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/abi"));
+}
+
 #[dir_test(
     dir: "$CARGO_MANIFEST_DIR/tests/fixtures/fe_test",
     glob: "*.fe",
@@ -4441,6 +4499,7 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "reentrancy_mutex",
     "reentrancy_mutex_storage_map",
     "reentrancy_tstor_ptr",
+    "return_observations",
     "revert_helpers",
     "root_effect_projection_key",
     "runtime_handle_preservation",

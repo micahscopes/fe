@@ -37,3 +37,41 @@ The [mailbox](tests/mailbox/README.md) uses the same editor. Acceptance
 pairs a request with its own reply port. Serving it produces a carried
 answer. The queue still owes placement in the caller's slot until that
 step is complete. Moving the delivery or the answer transfers the obligation.
+
+## Publishing a counter
+
+The [counter](tests/counter/src/lib.fe) handles six ordinary requests.
+`Count::Mix` takes three `u32` values. Starting at 10, `(2, 7, 1)` yields
+281. Swapping the first two inputs yields 731, so a reply test checks the
+field mapping independently of the types.
+
+The [publisher](tests/publication/src/generate.fe) chooses a Solidity
+signature, access to state and a payment rule for each operation.
+`fold_requests` visits the declared family in order. The [publication library](../actor_sol/src/publication.fe)
+checks one entry per request and emits a wire declaration and a matching
+receiver together. Both use the request's reply type. The contract
+compiler connects the Fe input decoder to each named arm and emits the JSON ABI.
+
+The receiver returns the handler's answer. The [EVM host](../std/src/evm/effects.fe)
+then finishes the [writer](../std/src/abi/reply.fe) or reverts the call.
+A failed reply rolls back the handler's writes. Keeping that step outside
+the receiver preserves the effects the caller sees. The [echo methods](tests/publication/src/bytes.fe)
+return bytes without reading state, so both appear as `pure` in the ABI.
+
+```sh
+fe test ingots/actor/tests/counter
+fe test ingots/actor/tests/publication
+```
+
+One [client](tests/publication/src/tests.fe) uses the handwritten wire types
+against both contracts. It checks replies, payment, truncated input and
+the state after a handler writes and then fails.
+
+The [read-only endpoint](tests/publication/src/reads.fe) selects just `Get`
+and `Zero` from the same actor. Both are public ABI entries. Any caller can
+read the value. Only the owner can read the marker. The endpoint passes
+read access to state in either case. Even its owner cannot call `Add`.
+
+The publication test calls this endpoint from two addresses. Its authorization
+check is an ordinary Fe function that uses the caller and stored owner.
+Adding a handler to the actor cannot add an entry to the declared family.

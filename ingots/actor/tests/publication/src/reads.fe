@@ -1,0 +1,51 @@
+use core::meta::{Code, Expr, Generate, Item, Uses, ident_of}
+use core::reflect::Reflect
+use counter::{Count, Counter, State}
+use actor_sol::publication::{Payment, expose, publish, require}
+use std::evm::Ctx
+
+// Counter implements six operations. This endpoint deliberately offers only two.
+type Reads = (Count::Get, Count::Zero)
+struct PublishReads {}
+pub struct Owner { pub address: u256 }
+
+fn is_owner() -> bool uses (ctx: Ctx, owner: Owner) {
+    ctx.caller().word() == owner.address
+}
+
+impl Generate for PublishReads {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let wire = ident_of("Read")
+        let read: Code<Uses> = quote uses { state }
+        let restricted: Code<Uses> = quote uses { state, owner, ctx }
+        let allowed: Code<Expr> = quote { is_owner() }
+        let target: Code<Expr> = quote { Counter {} }
+        let get = expose(Count::Get, "Get", "get()", read, Payment::Reject)
+        let zero = expose(Count::Zero, "Zero", "zero()", restricted, Payment::Reject)
+        let (methods, arms) = publish(Reads, wire, target, [get, require(zero, allowed)])
+        quote {
+            pub msg ${wire} {
+                ${..methods},
+            }
+
+            pub contract ReadOnly uses (ctx: Ctx) {
+                mut state: State,
+                mut owner: Owner,
+
+                init()
+                uses (mut state, mut owner, ctx)
+                {
+                    state.value = 10
+                    state.marker = 97
+                    owner.address = ctx.caller().word()
+                }
+
+                recv {
+                    ${..arms}
+                }
+            }
+        }
+    }
+}
+
+pub mod published with (PublishReads)

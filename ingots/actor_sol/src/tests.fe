@@ -1,0 +1,359 @@
+use abi::{SolDecode, SolDynBytes, SolError, SolLayout, SolProduct}
+use actor::{Handles, Request}
+use core::codec::{ArraySink, ByteSeq, ByteSink, CodecError}
+use core::marker::Copy
+use core::result::Result
+use ingot::{DispatchError, ReplyBuffer, SolEndpoint, SolWire, WordSink}
+
+pub struct Add { pub delta: u32 }
+pub struct Get {}
+impl Request for Add {
+    type Reply = u32
+}
+impl Request for Get {
+    type Reply = u32
+}
+impl SolLayout for Add with (SolProduct)
+impl SolDecode for Add with (SolProduct)
+impl SolLayout for Get with (SolProduct)
+impl SolDecode for Get with (SolProduct)
+impl SolWire for Add {
+    const SELECTOR: u32 = 0xcbe3a072
+}
+impl SolWire for Get {
+    const SELECTOR: u32 = 0x6d4ce63c
+}
+
+pub struct Counter { pub count: u32 }
+impl Handles<Add> for Counter {
+    uses E = ()
+    fn handle(mut self, _ req: own Add) -> u32 {
+        self.count += req.delta
+        self.count
+    }
+}
+impl Handles<Get> for Counter {
+    uses E = ()
+    fn handle(mut self, _ req: own Get) -> u32 {
+        self.count
+    }
+}
+
+pub struct AddBytes { pub payload: SolDynBytes<8> }
+impl Request for AddBytes {
+    type Reply = u32
+}
+impl SolLayout for AddBytes with (SolProduct)
+impl SolDecode for AddBytes with (SolProduct)
+impl SolWire for AddBytes {
+    const SELECTOR: u32 = 0x12345678
+}
+
+impl Handles<AddBytes> for Counter {
+    uses E = ()
+    fn handle(mut self, _ req: own AddBytes) -> u32 {
+        if req.payload.len > 0 {
+            self.count += req.payload.data[0] as u32
+        }
+        self.count
+    }
+}
+
+// A bytes reply is a single dynamic result, so the wire starts with
+// an offset to the length word. The bare payload starts with the length.
+pub struct ReadBytes {}
+impl Request for ReadBytes {
+    type Reply = SolDynBytes<2>
+}
+impl SolLayout for ReadBytes with (SolProduct)
+impl SolDecode for ReadBytes with (SolProduct)
+impl SolWire for ReadBytes {
+    const SELECTOR: u32 = 0x01020304
+}
+impl Handles<ReadBytes> for Counter {
+    uses E = ()
+    fn handle(mut self, _ request: own ReadBytes) -> SolDynBytes<2> {
+        SolDynBytes { data: [0xab, 0xcd], len: 2 }
+    }
+}
+
+mod bytes with (SolEndpoint<Counter, (ReadBytes,)>)
+
+#[test]
+fn a_single_dynamic_reply_includes_its_offset() {
+    var counter = Counter { count: 10 }
+    let input: [u8; 4] = [1, 2, 3, 4]
+    let output = match bytes::enter(mut counter, input, ReplyBuffer::new(96)) {
+        Result::Ok(out) => out,
+        Result::Err(_) => core::panic(),
+    }
+    assert!(output.len() == 96)
+    assert!(output.read_word(0) == 32)
+    assert!(output.read_word(32) == 2)
+    assert!(output.read_word(64) == (0xabcd as u256) << 240)
+    let reply = actor::direct(mut counter, ReadBytes {})
+    match ingot::encode_reply(reply) {
+        Result::Ok(exact) => assert!(exact == output),
+        _ => core::panic(),
+    }
+
+    // A short destination can fail on the offset, the length or the payload.
+    for limit in [31 as usize, 32, 64, 95] {
+        match bytes::enter(mut counter, input, ReplyBuffer::new(limit)) {
+            Result::Err(DispatchError::Reply(SolError::Codec(CodecError::BufferOverflow))) => {},
+            _ => core::panic(),
+        }
+    }
+}
+
+pub type Methods = (Add, AddBytes, Get)
+pub mod api with (SolEndpoint<Counter, Methods>)
+pub mod reader with (SolEndpoint<Counter, (Get,)>)
+
+fn dispatch<S: ByteSeq + Copy>(_ counter: mut Counter, _ input: S) -> Result<
+    DispatchError,
+    [u8; 32],
+> {
+    api::enter(mut counter, input, ArraySink<32>::new())
+}
+
+fn assert_word(_ result: own Result<DispatchError, [u8; 32]>, _ n: u8) {
+    match result {
+        Result::Err(_) => core::panic(),
+        Result::Ok(bytes) => {
+            var i: usize = 0
+            while i < 31 {
+                assert!(bytes[i] == 0)
+                i += 1
+            }
+            assert!(bytes[31] == n)
+        },
+    }
+}
+
+struct Frame { bytes: [u8; 36] }
+
+impl ByteSeq for Frame {
+    fn byte_len(self) -> usize {
+        36
+    }
+
+    fn byte_at(self, _ index: usize) -> u8 {
+        self.bytes[index]
+    }
+}
+
+#[test]
+fn a_generated_endpoint_accepts_a_source_without_copy() {
+    var counter = Counter { count: 10 }
+    var bytes: [u8; 36] = [0; 36]
+    bytes[0] = 0xcb
+    bytes[1] = 0xe3
+    bytes[2] = 0xa0
+    bytes[3] = 0x72
+    bytes[35] = 7
+    let result = api::enter(mut counter, Frame { bytes }, ArraySink<32>::new())
+    assert_word(result, 17)
+    assert!(counter.count == 17)
+}
+
+fn expect_ok<T>(_ result: own Result<CodecError, T>) -> T {
+    match result {
+        Result::Ok(value) => value,
+        Result::Err(_) => core::panic(),
+    }
+}
+
+#[test]
+fn one_word_accepts_chunks_and_rejects_incomplete_or_extra_bytes() {
+    let word: u256 = 0xab0000000000000000000000000000000000000000000000000000000000cdef
+    let direct = expect_ok(WordSink::new().write_be_u256(word))
+    assert!(expect_ok(direct.finish()) == word)
+
+    let first = expect_ok(WordSink::new().write_byte(0xab))
+    let middle = expect_ok(first.write_bytes([0; 29]))
+    let last = expect_ok(middle.write_bytes([0xcd, 0xef]))
+    assert!(expect_ok(last.finish()) == word)
+
+    let short = expect_ok(WordSink::new().write_bytes([0; 31]))
+    match short.finish() {
+        Result::Err(CodecError::Underflow { written, expected }) => {
+            assert!(written == 31 && expected == 32)
+        },
+        _ => core::panic(),
+    }
+    let full = expect_ok(WordSink::new().write_be_u256(word))
+    match full.write_byte(0) {
+        Result::Err(CodecError::BufferOverflow) => {},
+        _ => core::panic(),
+    }
+    let prefix = expect_ok(WordSink::new().write_byte(0))
+    match prefix.write_be_u256(word) {
+        Result::Err(CodecError::BufferOverflow) => {},
+        _ => core::panic(),
+    }
+}
+
+#[test]
+fn counter_calldata() {
+    var counter = Counter { count: 10 }
+    var add: [u8; 37] = [0; 37]
+    add[0] = 0xcb
+    add[1] = 0xe3
+    add[2] = 0xa0
+    add[3] = 0x72
+    add[35] = 5
+    add[36] = 0xff
+    assert_word(dispatch(mut counter, add), 15)
+    assert_word(
+        dispatch<[u8; 4]>(mut counter, [0x6d, 0x4c, 0xe6, 0x3c]),
+        15,
+    )
+    match dispatch<[u8; 4]>(mut counter, [0; 4]) {
+        Result::Err(DispatchError::Unknown) => {},
+        _ => core::panic(),
+    }
+    assert!(counter.count == 15)
+    match dispatch<[u8; 5]>(mut counter, [0xcb, 0xe3, 0xa0, 0x72, 5]) {
+        Result::Err(DispatchError::Malformed(_)) => {},
+        _ => core::panic(),
+    }
+    assert!(counter.count == 15)
+}
+
+// A receiver can answer an unrecognized selector without hiding a bad
+// argument to a method it does implement.
+fn dispatch_or_fallback<S: ByteSeq + Copy>(_ counter: mut Counter, _ input: S) -> Result<
+    DispatchError,
+    [u8; 32],
+> {
+    dispatch(mut counter, input).or_else(fallback)
+}
+
+fn fallback(_ error: own DispatchError) -> Result<DispatchError, [u8; 32]> {
+    match error {
+        DispatchError::Unknown => {
+            var reply: [u8; 32] = [0; 32]
+            reply[31] = 99
+            Result::Ok(reply)
+        },
+        other => Result::Err(other),
+    }
+}
+
+#[test]
+fn fallback_distinguishes_unknown_from_malformed() {
+    var counter = Counter { count: 10 }
+    assert_word(
+        dispatch_or_fallback<[u8; 3]>(mut counter, [0xcb, 0xe3, 0xa0]),
+        99,
+    )
+    assert_word(dispatch_or_fallback<[u8; 4]>(mut counter, [0; 4]), 99)
+    assert_word(
+        dispatch_or_fallback<[u8; 4]>(mut counter, [0x6d, 0x4c, 0xe6, 0x3c]),
+        10,
+    )
+    match dispatch_or_fallback<[u8; 4]>(mut counter, [0xcb, 0xe3, 0xa0, 0x72]) {
+        Result::Err(DispatchError::Malformed(_)) => {},
+        _ => core::panic(),
+    }
+    assert!(counter.count == 10)
+}
+
+#[test]
+fn dynamic_argument_offset() {
+    var counter = Counter { count: 2 }
+    // The payload begins at byte 4. Its offset word points to byte 4 + 32.
+    var frame: [u8; 100] = [0; 100]
+    frame[0] = 0x12
+    frame[1] = 0x34
+    frame[2] = 0x56
+    frame[3] = 0x78
+    frame[35] = 32
+    frame[67] = 1
+    frame[68] = 7
+    assert_word(dispatch(mut counter, frame), 9)
+
+    var truncated: [u8; 36] = [0; 36]
+    var i: usize = 0
+    while i < 36 {
+        truncated[i] = frame[i]
+        i += 1
+    }
+    match dispatch(mut counter, truncated) {
+        Result::Err(DispatchError::Malformed(_)) => {},
+        _ => core::panic(),
+    }
+    assert!(counter.count == 9)
+    match dispatch<[u8; 3]>(mut counter, [0x12, 0x34, 0x56]) {
+        Result::Err(DispatchError::Unknown) => {},
+        _ => core::panic(),
+    }
+    assert!(counter.count == 9)
+}
+
+#[test]
+fn failed_reply_keeps_handler_effects() {
+    var counter = Counter { count: 10 }
+    var frame: [u8; 36] = [0; 36]
+    frame[0] = 0xcb
+    frame[1] = 0xe3
+    frame[2] = 0xa0
+    frame[3] = 0x72
+    frame[35] = 5
+    match api::enter(mut counter, frame, ArraySink<31>::new()) {
+        Result::Err(DispatchError::Reply(_)) => {},
+        _ => core::panic(),
+    }
+    assert!(counter.count == 15)
+}
+
+// Publication chooses a subset even when the actor has other handlers.
+#[test]
+fn a_reader_publishes_only_get() {
+    var counter = Counter { count: 10 }
+    var add: [u8; 36] = [0; 36]
+    add[0] = 0xcb
+    add[1] = 0xe3
+    add[2] = 0xa0
+    add[3] = 0x72
+    add[35] = 5
+    match reader::enter(mut counter, add, WordSink::new()) {
+        Result::Err(DispatchError::Unknown) => {},
+        _ => core::panic(),
+    }
+    let get: [u8; 4] = [0x6d, 0x4c, 0xe6, 0x3c]
+    match reader::enter(mut counter, get, WordSink::new()) {
+        Result::Ok(n) => assert!(n == 10),
+        _ => core::panic(),
+    }
+    assert!(counter.count == 10)
+}
+
+// Both exits before decoding and a malformed selected request must abort
+// the same carried sink that a successful handler would finish.
+#[test]
+fn a_carried_reply_is_settled_on_every_dispatch_path() {
+    var counter = Counter { count: 10 }
+    let short: [u8; 3] = [0xcb, 0xe3, 0xa0]
+    let unknown: [u8; 4] = [0; 4]
+    let incomplete: [u8; 4] = [0xcb, 0xe3, 0xa0, 0x72]
+    match api::enter(mut counter, short, ReplyBuffer::new(32)) {
+        Result::Err(DispatchError::Unknown) => {},
+        _ => core::panic(),
+    }
+    match api::enter(mut counter, unknown, ReplyBuffer::new(32)) {
+        Result::Err(DispatchError::Unknown) => {},
+        _ => core::panic(),
+    }
+    match api::enter(mut counter, incomplete, ReplyBuffer::new(32)) {
+        Result::Err(DispatchError::Malformed(_)) => {},
+        _ => core::panic(),
+    }
+    let get: [u8; 4] = [0x6d, 0x4c, 0xe6, 0x3c]
+    match reader::enter(mut counter, get, ReplyBuffer::new(32)) {
+        Result::Ok(bytes) => assert!(bytes.len() == 32 && bytes.read_be<u256>(0) == 10),
+        _ => core::panic(),
+    }
+    assert!(counter.count == 10)
+}

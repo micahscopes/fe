@@ -1,0 +1,129 @@
+use actor::{Handles, Request}
+use core::abi::Bytes
+use core::meta::{Code, Expr, Generate, Item, Uses, empty, ident_of}
+use core::reflect::Reflect
+use actor_sol::publication::{Payment, expose, publish}
+use std::abi::sol
+use std::evm::{Call, Create, Evm}
+
+// One dynamic result has an outer offset. Two results already form a list.
+pub msg Calls {
+    #[selector = sol("echo(bytes)")]
+    Echo { data: Bytes } -> Bytes,
+    #[selector = sol("tagged(bytes,uint32)")]
+    Tagged { data: Bytes, tag: u32 } -> (Bytes, u32),
+}
+
+pub contract DeclaredBytes {
+    recv Calls {
+        Echo { data } -> Bytes {
+            data
+        }
+        Tagged { data, tag } -> (Bytes, u32) {
+            (data, tag)
+        }
+    }
+}
+
+pub struct Echo { pub data: Bytes }
+pub struct Tagged { pub data: Bytes, pub tag: u32 }
+
+impl Request for Echo {
+    type Reply = Bytes
+}
+impl Request for Tagged {
+    type Reply = (Bytes, u32)
+}
+
+pub struct Mirror {}
+
+impl Handles<Echo> for Mirror {
+    uses E = ()
+    fn handle(mut self, _ request: own Echo) -> Bytes {
+        let Echo { data } = request
+        data
+    }
+}
+
+impl Handles<Tagged> for Mirror {
+    uses E = ()
+    fn handle(mut self, _ request: own Tagged) -> (Bytes, u32) {
+        let Tagged { data, tag } = request
+        (data, tag)
+    }
+}
+
+type Family = (Echo, Tagged)
+struct Publish {}
+
+impl Generate for Publish {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let wire = ident_of("Methods")
+        let access = empty<Uses>()
+        let target: Code<Expr> = quote { Mirror {} }
+        // Reverse the descriptions. Declaration order still follows Family.
+        let (methods, arms) = publish(
+            Family,
+            wire,
+            target,
+            [
+                expose(
+                    Tagged,
+                    "Tagged",
+                    "tagged(bytes,uint32)",
+                    access,
+                    Payment::Reject,
+                ),
+                expose(Echo, "Echo", "echo(bytes)", access, Payment::Reject),
+            ],
+        )
+        quote {
+            pub msg ${wire} {
+                ${..methods},
+            }
+            pub contract ProjectedBytes {
+                recv {
+                    ${..arms}
+                }
+            }
+        }
+    }
+}
+
+// The declaration and receiver must agree on the reply type and field order.
+pub mod published with (Publish)
+
+fn exercise(_ addr: Address) uses (evm: mut Evm) {
+    let input = Bytes::from_word_prefix(word: 0xabcd << 240, len: 2)
+    let one: Bytes = evm
+        .call(
+            addr,
+            gas: 150000,
+            value: Wei::zero(),
+            message: Calls::Echo { data: input },
+        )
+    assert(
+        one.len() == 2 && one.byte_at(0) == 0xab && one.byte_at(1) == 0xcd,
+    )
+    let (data, tag) = evm
+        .call(
+            addr,
+            gas: 150000,
+            value: Wei::zero(),
+            message: Calls::Tagged { data: one, tag: 7 },
+        )
+    assert(
+        data.len() == 2 && data.byte_at(0) == 0xab && data.byte_at(1) == 0xcd,
+    )
+    assert(tag == 7)
+}
+
+#[test]
+fn dynamic_results_match_the_declared_interface() uses (evm: mut Evm) {
+    exercise(
+        evm.create2<DeclaredBytes>(value: Wei::zero(), args: (), salt: 1),
+    )
+    exercise(
+        evm.create2<published::ProjectedBytes>(value: Wei::zero(), args: (), salt: 2),
+    )
+}
