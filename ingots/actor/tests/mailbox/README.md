@@ -40,6 +40,23 @@ Skipping the call loses the delivery. Calling twice reuses a moved
 closure. Even after the call, discarding the answer loses the pending
 reply. The compiler rejects all three edits.
 
-This example requires a compiler with `carry`. From the repository root
-run `fe test ingots/actor/tests/mailbox`. The example drains a local
-queue to completion. It does not model cancellation or transport failure.
+## What happens on a miss or shutdown?
+
+The [account example](src/mail.fe#L155-L311) accepts a payment together
+with a permit. The permit travels back in the receipt. A missed route
+returns the entire delivery to the caller of `select`, including the
+pending reply. A second route can serve it. The completed answer can
+also pass through a missed route.
+
+An open account holds one waiting payment. On a turn it serves that
+payment and takes responsibility for the next. Closing the account
+consumes the endpoint and returns the unprocessed request with its
+permit. A previously computed receipt still has to be delivered.
+
+The test advances one account twice and the other once. It closes both,
+checks both unused permits, then collects the three completed answers
+out of order. Reusing a closed account is a type error. The example
+assumes orderly local shutdown. It makes no guarantee about crashes
+or whether an executor ever runs a job.
+
+Run `fe test ingots/actor/tests/mailbox` from the repository root.
