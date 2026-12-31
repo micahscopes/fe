@@ -1,0 +1,33 @@
+use std::abi::sol
+use std::evm::{Address, Call}
+
+pub msg Counter {
+    #[selector = sol("get()")]
+    Get {} -> u32,
+
+    #[selector = sol("mix(uint32,uint32,uint32)")]
+    Mix { a: u32, b: u32, c: u32 } -> u32,
+}
+
+pub msg Probe {
+    #[selector = sol("inspect(address)")]
+    Inspect { addr: Address } -> (u32, bool, u32),
+}
+
+// Both calls use the same address and gas allowance. A static call can read
+// the counter, but cannot commit the state change in Mix.
+pub contract StaticReader uses (call: Call) {
+    recv Probe {
+        Inspect { addr } -> (u32, bool, u32) uses (call) {
+            let before: u32 = call.static(addr, gas: 100000, message: Counter::Get {})
+            let mixed = call
+                .try_static(
+                    addr,
+                    gas: 100000,
+                    message: Counter::Mix { a: 2, b: 7, c: 1 },
+                )
+            let after: u32 = call.static(addr, gas: 100000, message: Counter::Get {})
+            (before, mixed.success(), after)
+        }
+    }
+}
