@@ -1461,6 +1461,9 @@ impl ToDoc for ast::Expr {
         match self.kind() {
             ExprKind::QuoteHole(hole) => quote_hole_doc(ctx, hole.syntax()),
             ExprKind::Quote(quote) => quote.to_doc(ctx),
+            ExprKind::QuoteTemplate(quote_tmpl) => ctx
+                .alloc
+                .text(ctx.snippet(quote_tmpl.syntax().text_range())),
             ExprKind::Lit(lit) => lit.to_doc(ctx),
             ExprKind::Block(block) => block.to_doc(ctx),
             ExprKind::Closure(closure) => closure.to_doc(ctx),

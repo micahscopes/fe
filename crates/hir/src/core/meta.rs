@@ -118,6 +118,31 @@ pub fn code_kind_from_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Opti
     code_kind_from_marker_ty(db, marker)
 }
 
+/// Resolves `core::meta::Template<H>` to its hole type `H`.
+pub fn template_hole_ty_from_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> Option<TyId<'db>> {
+    let ty = ty.as_capability(db).map_or(ty, |(_, inner)| inner);
+    let (base, args) = ty.decompose_ty_app(db);
+    let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
+        return None;
+    };
+    if !base.ingot(db).is_some_and(|ingot| {
+        ingot.kind(db) == IngotKind::Core
+            && is_authorized_builtin_library(db, ingot, BuiltinLibrary::Core)
+    }) {
+        return None;
+    }
+    let adt_ref = adt.adt_ref(db);
+    if adt_ref.scope().top_mod(db).name(db).data(db) != "meta"
+        || adt_ref.name(db).is_none_or(|n| n.data(db) != "Template")
+    {
+        return None;
+    }
+    args.first().copied()
+}
+
 /// Resolves a `core::meta::<Category>` marker type to its [`CodeKind`].
 pub fn code_kind_from_marker_ty<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -859,6 +884,24 @@ pub fn sem_const_open_scopes<'db>(db: &'db dyn HirAnalysisDb, val: SemConstId<'d
             } => {
                 out.extend_from_slice(code.open_scopes());
             }
+            SemConstValue::Meta {
+                value: MetaValue::TemplateView(view),
+                ..
+            } => {
+                out.extend_from_slice(&view.open_scopes);
+            }
+            SemConstValue::Meta {
+                value: MetaValue::TemplateHole(hole),
+                ..
+            } => {
+                out.extend_from_slice(&hole.view.open_scopes);
+            }
+            SemConstValue::Meta {
+                value: MetaValue::Template(data),
+                ..
+            } => {
+                out.extend_from_slice(&data.open_scopes);
+            }
             SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => {
                 stack.extend(elems.iter().copied());
             }
@@ -873,6 +916,82 @@ pub fn sem_const_open_scopes<'db>(db: &'db dyn HirAnalysisDb, val: SemConstId<'d
     out
 }
 
+/// Opaque diagnostic anchor for a quotation or template hole origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct SourceSiteHandle<'db> {
+    pub site: Option<(Body<'db>, ExprId)>,
+}
+
+/// Metadata for one ordered splice hole in an authored `Code<K>` template view.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct TemplateHoleMeta<'db> {
+    pub ordinal: usize,
+    pub is_spread: bool,
+    pub expected: QuoteHoleExpect,
+    pub value: SemConstId<'db>,
+    pub hole_expr: ExprId,
+}
+
+/// Read-only view payload over a direct authored `CodeData::Quote` fragment.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct TemplateViewInner<'db> {
+    pub kind: CodeKind,
+    pub body: Body<'db>,
+    pub quote_expr: ExprId,
+    pub chunks: Box<[Box<[u8]>]>,
+    pub holes: Box<[TemplateHoleMeta<'db>]>,
+    /// Sorted, deduplicated open scope IDs carried by the inspected quote or its holes.
+    pub open_scopes: Box<[u64]>,
+}
+
+/// Shared O(1)-cloneable read-only view over a direct authored `CodeData::Quote` fragment.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct TemplateViewHandle<'db>(pub Arc<TemplateViewInner<'db>>);
+
+impl<'db> std::ops::Deref for TemplateViewHandle<'db> {
+    type Target = TemplateViewInner<'db>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Read-only handle to one ordered hole inside a [`TemplateViewHandle`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct TemplateHoleHandle<'db> {
+    pub view: TemplateViewHandle<'db>,
+    pub index: usize,
+}
+
+/// Immutable payload for a target-neutral text template interleaving literal byte chunks with typed holes.
+/// Always satisfies `chunks.len() == holes.len() + 1` and `hole_sites.len() == holes.len()`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct TemplateDataInner<'db> {
+    pub chunks: Box<[Box<[u8]>]>,
+    pub holes: Box<[SemConstId<'db>]>,
+    pub hole_sites: Box<[Option<SourceSiteHandle<'db>>]>,
+    /// Sorted, deduplicated open scope IDs carried by any hole value.
+    pub open_scopes: Box<[u64]>,
+}
+
+/// Shared O(1)-cloneable handle to a target-neutral text template.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct TemplateData<'db>(pub Arc<TemplateDataInner<'db>>);
+
+impl<'db> std::ops::Deref for TemplateData<'db> {
+    type Target = TemplateDataInner<'db>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'db> TemplateData<'db> {
+    pub fn new(inner: TemplateDataInner<'db>) -> Self {
+        Self(Arc::new(inner))
+    }
+}
+
 /// Compile-time metadata value carried inside `SemConstValue::Meta`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum MetaValue<'db> {
@@ -881,13 +1000,24 @@ pub enum MetaValue<'db> {
     Attr(AttrHandle<'db>),
     Ident(IdentHandle),
     Code(ItemCode<'db>),
+    SourceSite(SourceSiteHandle<'db>),
+    TemplateView(TemplateViewHandle<'db>),
+    TemplateHole(TemplateHoleHandle<'db>),
+    Template(TemplateData<'db>),
 }
 
 impl<'db> MetaValue<'db> {
     pub fn has_unclosed_scopes(&self) -> bool {
         match self {
             Self::Code(code) => code.has_unclosed_scopes(),
-            Self::Field(_) | Self::Variant(_) | Self::Attr(_) | Self::Ident(_) => false,
+            Self::TemplateView(view) => !view.open_scopes.is_empty(),
+            Self::TemplateHole(hole) => !hole.view.open_scopes.is_empty(),
+            Self::Template(data) => !data.open_scopes.is_empty(),
+            Self::Field(_)
+            | Self::Variant(_)
+            | Self::Attr(_)
+            | Self::Ident(_)
+            | Self::SourceSite(_) => false,
         }
     }
 
@@ -935,6 +1065,10 @@ impl<'db> MetaValue<'db> {
             }
             (Self::Field(a), Self::Field(b)) => field_eq(db, a, b),
             (Self::Code(a), Self::Code(b)) => a == b,
+            (Self::SourceSite(a), Self::SourceSite(b)) => a == b,
+            (Self::TemplateView(a), Self::TemplateView(b)) => a == b,
+            (Self::TemplateHole(a), Self::TemplateHole(b)) => a == b,
+            (Self::Template(a), Self::Template(b)) => a == b,
             _ => false,
         }
     }
@@ -1112,7 +1246,7 @@ pub fn quote_holes(quote: &ast::QuoteExpr) -> Vec<QuoteHoleNode> {
     stack.reverse();
     while let Some(node) = stack.pop() {
         match node.kind() {
-            SyntaxKind::QuoteExpr => continue,
+            SyntaxKind::QuoteExpr | SyntaxKind::QuoteTemplateExpr => continue,
             SyntaxKind::QuoteHoleExpr => {
                 let hole_range = node.text_range();
                 let spread_kind = spread_expected_code_kind(&node);
@@ -1228,6 +1362,7 @@ fn collect_quote_ident_tokens(quote: &ast::QuoteExpr) -> rustc_hash::FxHashSet<S
         match elem {
             parser::NodeOrToken::Node(node) => match node.kind() {
                 SyntaxKind::QuoteExpr
+                | SyntaxKind::QuoteTemplateExpr
                 | SyntaxKind::QuoteHoleExpr
                 | SyntaxKind::QuoteHoleType
                 | SyntaxKind::QuoteHoleArm
@@ -1959,6 +2094,168 @@ fn freeze_item_code_inner<'db>(
     }
 }
 
+/// Slices exact intervening UTF-8 source bytes between strictly ordered,
+/// non-overlapping hole ranges contained inside `body_range`.
+pub(crate) fn slice_authored_quote_chunks(
+    quote_text: &str,
+    body_range: parser::TextRange,
+    hole_ranges: &[parser::TextRange],
+) -> Result<Vec<Box<[u8]>>, String> {
+    let body_start: usize = body_range.start().into();
+    let body_end: usize = body_range.end().into();
+    if body_start > body_end || body_end > quote_text.len() {
+        return Err("quote body range is out of bounds".into());
+    }
+    if !quote_text.is_char_boundary(body_start) || !quote_text.is_char_boundary(body_end) {
+        return Err("quote body range does not fall on UTF-8 boundaries".into());
+    }
+    let mut chunks = Vec::with_capacity(hole_ranges.len() + 1);
+    let mut cursor = body_start;
+    for (idx, range) in hole_ranges.iter().enumerate() {
+        let start: usize = range.start().into();
+        let end: usize = range.end().into();
+        if start < body_start || end > body_end || start > end {
+            return Err(format!("quote hole {idx} range is outside the quote body"));
+        }
+        if start < cursor {
+            return Err(format!(
+                "quote hole {idx} overlaps or precedes the previous hole"
+            ));
+        }
+        if !quote_text.is_char_boundary(start) || !quote_text.is_char_boundary(end) {
+            return Err(format!(
+                "quote hole {idx} range does not fall on UTF-8 boundaries"
+            ));
+        }
+        chunks.push(
+            quote_text.as_bytes()[cursor..start]
+                .to_vec()
+                .into_boxed_slice(),
+        );
+        cursor = end;
+    }
+    chunks.push(
+        quote_text.as_bytes()[cursor..body_end]
+            .to_vec()
+            .into_boxed_slice(),
+    );
+    Ok(chunks)
+}
+
+fn quote_body_inner_range(quote_node: &ast::QuoteExpr) -> Result<parser::TextRange, String> {
+    let body_node = quote_node
+        .syntax()
+        .children()
+        .find(|n| {
+            matches!(
+                n.kind(),
+                SyntaxKind::BlockExpr
+                    | SyntaxKind::QuoteItemList
+                    | SyntaxKind::MatchArmList
+                    | SyntaxKind::QuoteWhere
+                    | SyntaxKind::QuoteTypeList
+                    | SyntaxKind::FuncParamList
+                    | SyntaxKind::RecordFieldDefList
+                    | SyntaxKind::RecordPatFieldList
+                    | SyntaxKind::VariantDefList
+                    | SyntaxKind::MsgVariantList
+                    | SyntaxKind::RecvArmList
+                    | SyntaxKind::UsesParamList
+                    | SyntaxKind::QuoteStmtList
+                    | SyntaxKind::QuotePat
+            )
+        })
+        .ok_or_else(|| "could not locate quote body syntax node".to_string())?;
+    let mut lbrace = None;
+    let mut rbrace = None;
+    for elem in body_node.children_with_tokens() {
+        if let parser::NodeOrToken::Token(tok) = elem {
+            if lbrace.is_none() && tok.kind() == SyntaxKind::LBrace {
+                lbrace = Some(tok.text_range().end());
+            }
+            if tok.kind() == SyntaxKind::RBrace {
+                rbrace = Some(tok.text_range().start());
+            }
+        }
+    }
+    match (lbrace, rbrace) {
+        (Some(start), Some(end)) if start <= end => Ok(parser::TextRange::new(start, end)),
+        _ => Err("could not locate quote body delimiters".into()),
+    }
+}
+
+/// Builds a read-only [`TemplateViewHandle`] for a direct authored `CodeData::Quote`.
+pub(crate) fn build_template_view<'db>(
+    db: &'db dyn HirAnalysisDb,
+    code: &ItemCode<'db>,
+) -> Result<TemplateViewHandle<'db>, String> {
+    let CodeData::Quote {
+        body, expr, holes, ..
+    } = code.data()
+    else {
+        return Err("code fragment is not an authored quotation".into());
+    };
+    let Some((_, quote_node, _, _)) = find_quote_ast_node(db, *body, *expr) else {
+        return Err("could not locate source AST for `quote` expression".into());
+    };
+    let hole_nodes = quote_holes(&quote_node);
+    if hole_nodes.len() != holes.len() {
+        return Err(format!(
+            "quote template hole count mismatch: template has {} holes, evaluated {}",
+            hole_nodes.len(),
+            holes.len()
+        ));
+    }
+    let crate::hir_def::Partial::Present(crate::hir_def::Expr::ItemQuote {
+        holes: hir_holes, ..
+    }) = expr.data(db, *body)
+    else {
+        return Err("could not locate HIR hole expressions for `quote`".into());
+    };
+    if hir_holes.len() != holes.len() {
+        return Err(format!(
+            "quote HIR hole count mismatch: HIR has {} holes, evaluated {}",
+            hir_holes.len(),
+            holes.len()
+        ));
+    }
+    let body_range = quote_body_inner_range(&quote_node)?;
+    let hole_ranges: Vec<parser::TextRange> = hole_nodes.iter().map(|h| h.hole_range).collect();
+    let quote_text = quote_node.syntax().text().to_string();
+    let chunks = slice_authored_quote_chunks(&quote_text, body_range, &hole_ranges)?;
+    let mut meta_holes = Vec::with_capacity(holes.len());
+    for (idx, ((node, &value), &(hole_expr, _))) in hole_nodes
+        .iter()
+        .zip(holes.iter())
+        .zip(hir_holes.iter())
+        .enumerate()
+    {
+        let expected = match node.expected {
+            QuoteHoleExpect::BlockTopLevel => match code.kind() {
+                CodeKind::Item => QuoteHoleExpect::Item,
+                CodeKind::Pat => QuoteHoleExpect::Pat,
+                _ => QuoteHoleExpect::StmtOrExpr,
+            },
+            other => other,
+        };
+        meta_holes.push(TemplateHoleMeta {
+            ordinal: idx,
+            is_spread: node.is_spread,
+            expected,
+            value,
+            hole_expr,
+        });
+    }
+    Ok(TemplateViewHandle(Arc::new(TemplateViewInner {
+        kind: code.kind(),
+        body: *body,
+        quote_expr: *expr,
+        chunks: chunks.into_boxed_slice(),
+        holes: meta_holes.into_boxed_slice(),
+        open_scopes: code.open_scopes().to_vec().into_boxed_slice(),
+    })))
+}
+
 fn find_quote_ast_node<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
@@ -2029,6 +2326,12 @@ fn freeze_hole_value<'db>(
                 .to_string()
                 .into()),
             MetaValue::Attr(_) => Err("cannot splice `Attr` handle directly into `quote`"
+                .to_string()
+                .into()),
+            MetaValue::SourceSite(_)
+            | MetaValue::TemplateView(_)
+            | MetaValue::TemplateHole(_)
+            | MetaValue::Template(_) => Err("cannot splice template handle directly into `quote`"
                 .to_string()
                 .into()),
         },
@@ -4349,5 +4652,140 @@ impl<T: Helper> Target for Wrap<T> with (GenericP<T>)
                 kind: common::generation::FrozenCodeKind::Where
             }
         ));
+    }
+
+    #[test]
+    fn slice_authored_quote_chunks_preserves_bytes_and_rejects_bad_ranges() {
+        use parser::{TextRange, TextSize};
+        let range =
+            |start: u32, end: u32| TextRange::new(TextSize::from(start), TextSize::from(end));
+
+        let src = "quote { -- α  (ok)\n${a}${b} }";
+        let lbrace = src.find('{').unwrap() as u32 + 1;
+        let rbrace = src.rfind('}').unwrap() as u32;
+        let a_start = src.find("${a}").unwrap() as u32;
+        let a_end = a_start + 4;
+        let b_start = src.find("${b}").unwrap() as u32;
+        let b_end = b_start + 4;
+
+        let chunks = slice_authored_quote_chunks(
+            src,
+            range(lbrace, rbrace),
+            &[range(a_start, a_end), range(b_start, b_end)],
+        )
+        .expect("valid ranges");
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|c| std::str::from_utf8(c).unwrap())
+                .collect::<Vec<_>>(),
+            vec![" -- α  (ok)\n", "", " "]
+        );
+
+        // Overlapping ranges rejected.
+        assert!(
+            slice_authored_quote_chunks(
+                src,
+                range(lbrace, rbrace),
+                &[range(a_start, a_end + 1), range(b_start, b_end)],
+            )
+            .is_err()
+        );
+        // Out-of-order ranges rejected.
+        assert!(
+            slice_authored_quote_chunks(
+                src,
+                range(lbrace, rbrace),
+                &[range(b_start, b_end), range(a_start, a_end)],
+            )
+            .is_err()
+        );
+        // Out-of-body range rejected.
+        assert!(slice_authored_quote_chunks(src, range(lbrace, rbrace), &[range(0, 5)]).is_err());
+        // Non-UTF-8 boundary rejected.
+        let alpha_mid = src.find('α').unwrap() as u32 + 1;
+        assert!(
+            slice_authored_quote_chunks(
+                src,
+                range(lbrace, rbrace),
+                &[range(alpha_mid, alpha_mid + 1)]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn template_handles_propagate_open_scopes_and_reject_complete_execution() {
+        use crate::analysis::semantic::ctfe::VerifiedConstValueId;
+        use crate::analysis::semantic::{SemConstId, SemConstValue};
+        use crate::analysis::ty::ty_def::TyId;
+        use crate::test_db::HirAnalysisTestDb;
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("open_scope_template.fe".into(), "pub fn dummy() {}\n");
+        let (module, _) = db.top_mod(file);
+        let scope = module.scope();
+        let body = module
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                crate::hir_def::ItemKind::Func(f) => f.body(&db),
+                _ => None,
+            })
+            .expect("dummy body");
+        let expr = crate::hir_def::ExprId::from_u32(0);
+        let ty = TyId::unit(&db);
+        let open_code = ItemCode::with_metadata(
+            CodeKind::Expr,
+            CodeData::ScopedBinding {
+                id: 7,
+                kind: ScopedBindingKind::Local,
+                label: "x".into(),
+                is_expr: true,
+            },
+            1,
+            Box::new([7]),
+        );
+        let open_hole = SemConstId::new(
+            &db,
+            SemConstValue::Meta {
+                ty,
+                value: MetaValue::Code(open_code),
+            },
+        );
+        let view = TemplateViewHandle(Arc::new(TemplateViewInner {
+            kind: CodeKind::Expr,
+            body,
+            quote_expr: expr,
+            chunks: Box::new([Box::new([]), Box::new([])]),
+            holes: Box::new([TemplateHoleMeta {
+                ordinal: 0,
+                is_spread: false,
+                expected: QuoteHoleExpect::Expr,
+                value: open_hole,
+                hole_expr: expr,
+            }]),
+            open_scopes: Box::new([7]),
+        }));
+        let hole = TemplateHoleHandle {
+            view: view.clone(),
+            index: 0,
+        };
+        let tmpl = TemplateData::new(TemplateDataInner {
+            chunks: Box::new([Box::new([]), Box::new([])]),
+            holes: Box::new([open_hole]),
+            hole_sites: Box::new([None]),
+            open_scopes: Box::new([7]),
+        });
+        assert_eq!(scope, module.scope());
+        for meta in [
+            MetaValue::TemplateView(view),
+            MetaValue::TemplateHole(hole),
+            MetaValue::Template(tmpl),
+        ] {
+            assert!(meta.has_unclosed_scopes());
+            let val = SemConstId::new(&db, SemConstValue::Meta { ty, value: meta });
+            assert_eq!(sem_const_open_scopes(&db, val), vec![7]);
+            assert!(VerifiedConstValueId::from_complete_execution(&db, val).is_err());
+        }
     }
 }

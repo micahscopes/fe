@@ -9,6 +9,7 @@ pub(crate) mod traits_in_scope;
 mod visibility_checker;
 use visibility_checker::is_scope_nameable_by_plain_path;
 pub use visibility_checker::is_scope_visible_from;
+pub(crate) use visibility_checker::is_ty_visible_from;
 pub(crate) use visibility_checker::is_use_visible;
 
 use crate::core::hir_def::TopLevelMod;

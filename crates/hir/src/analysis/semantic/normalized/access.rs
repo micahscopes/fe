@@ -129,7 +129,8 @@ impl<'db> NStatementKind<'db> {
                 NExpr::AggregateMake { fields, .. }
                 | NExpr::EnumMake { fields, .. }
                 | NExpr::ConstructType { args: fields, .. }
-                | NExpr::ItemQuote { holes: fields, .. } => {
+                | NExpr::ItemQuote { holes: fields, .. }
+                | NExpr::TemplateQuote { holes: fields, .. } => {
                     accesses.extend(
                         fields
                             .iter()

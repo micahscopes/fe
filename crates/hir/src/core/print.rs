@@ -943,6 +943,18 @@ impl<'db> Expr<'db> {
                     .join(", ");
                 format!("quote {{ /* holes: {holes_str} */ }}")
             }
+
+            Expr::TemplateQuote { holes, .. } => {
+                let holes_str = holes
+                    .iter()
+                    .map(|h| {
+                        unwrap_partial_ref(h.data(db, body), "TemplateQuote::hole")
+                            .pretty_print(db, body, indent)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("quote template {{ /* holes: {holes_str} */ }}")
+            }
         }
     }
 }

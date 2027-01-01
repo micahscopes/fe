@@ -759,6 +759,9 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
             Expr::ItemQuote { holes, .. } => {
                 holes.iter().for_each(|(hole, _)| self.check_expr(*hole));
             }
+            Expr::TemplateQuote { holes, .. } => {
+                holes.iter().for_each(|hole| self.check_expr(*hole));
+            }
         }
     }
 

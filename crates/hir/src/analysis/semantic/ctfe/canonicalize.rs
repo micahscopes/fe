@@ -337,7 +337,8 @@ fn collect_local_roots(body: &SemanticBody<'_>) -> LocalRoots {
                         | SExpr::CodeRegionOffset { .. }
                         | SExpr::CodeRegionLen { .. }
                         | SExpr::ConstructType { .. }
-                        | SExpr::ItemQuote { .. } => Vec::new(),
+                        | SExpr::ItemQuote { .. }
+                        | SExpr::TemplateQuote { .. } => Vec::new(),
                     };
                     (*dst, sources, address, writes)
                 }

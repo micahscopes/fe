@@ -393,7 +393,8 @@ fn expr_requires_runtime_eval_when_erased(expr: &NExpr<'_>) -> bool {
         | NExpr::CodeRegionOffset { .. }
         | NExpr::CodeRegionLen { .. }
         | NExpr::ConstructType { .. }
-        | NExpr::ItemQuote { .. } => false,
+        | NExpr::ItemQuote { .. }
+        | NExpr::TemplateQuote { .. } => false,
     }
 }
 
@@ -1023,7 +1024,8 @@ impl<'db> RmirEmitter<'db> {
                 | NExpr::CodeRegionOffset { .. }
                 | NExpr::CodeRegionLen { .. }
                 | NExpr::ConstructType { .. }
-                | NExpr::ItemQuote { .. } => false,
+                | NExpr::ItemQuote { .. }
+                | NExpr::TemplateQuote { .. } => false,
             };
             if self.value_class(temp) == Some(&slot_class)
                 && !stored_by_normalized_root
@@ -1388,7 +1390,7 @@ impl<'db> RmirEmitter<'db> {
                     },
                 );
             }
-            NExpr::ConstructType { .. } | NExpr::ItemQuote { .. } => {
+            NExpr::ConstructType { .. } | NExpr::ItemQuote { .. } | NExpr::TemplateQuote { .. } => {
                 unreachable!("compile-time type construction cannot reach runtime MIR lowering")
             }
         }
@@ -5113,7 +5115,8 @@ impl<'db> RmirEmitter<'db> {
             | NExpr::CodeRegionOffset { .. }
             | NExpr::CodeRegionLen { .. }
             | NExpr::ConstructType { .. }
-            | NExpr::ItemQuote { .. } => false,
+            | NExpr::ItemQuote { .. }
+            | NExpr::TemplateQuote { .. } => false,
         }
     }
 

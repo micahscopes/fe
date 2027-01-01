@@ -126,7 +126,8 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             | SExpr::CodeRegionOffset { .. }
             | SExpr::CodeRegionLen { .. }
             | SExpr::ConstructType { .. }
-            | SExpr::ItemQuote { .. } => ordinary_direct_value_role(),
+            | SExpr::ItemQuote { .. }
+            | SExpr::TemplateQuote { .. } => ordinary_direct_value_role(),
         }
     }
 
@@ -169,7 +170,8 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             | SExpr::CodeRegionOffset { .. }
             | SExpr::CodeRegionLen { .. }
             | SExpr::ConstructType { .. }
-            | SExpr::ItemQuote { .. } => None,
+            | SExpr::ItemQuote { .. }
+            | SExpr::TemplateQuote { .. } => None,
         }
     }
 
@@ -259,7 +261,8 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             | SExpr::CodeRegionOffset { .. }
             | SExpr::CodeRegionLen { .. }
             | SExpr::ConstructType { .. }
-            | SExpr::ItemQuote { .. } => Vec::new(),
+            | SExpr::ItemQuote { .. }
+            | SExpr::TemplateQuote { .. } => Vec::new(),
         }
     }
 

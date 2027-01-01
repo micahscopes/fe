@@ -2695,6 +2695,61 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     MetaValue::Code(code),
                 )))
             }
+            SExpr::TemplateQuote {
+                chunks,
+                hole_exprs,
+                holes,
+            } => {
+                use crate::core::meta::{
+                    MetaValue, SourceSiteHandle, TemplateData, TemplateDataInner,
+                    merge_open_scopes, sem_const_open_scopes,
+                };
+                if chunks.len() != holes.len() + 1 || hole_exprs.len() != holes.len() {
+                    return Err(CtfeError::InvalidBody { origin }.into());
+                }
+                let args = self.eval_value_args(frame_idx, &holes, origin)?;
+                let body = self.frames[frame_idx].body.template_owner.body(self.db);
+                let mut open_scopes: Box<[u64]> = Box::new([]);
+                let mut materialized_holes = Vec::with_capacity(args.len());
+                let mut hole_sites = Vec::with_capacity(args.len());
+                for (arg, &hole_expr) in args.into_iter().zip(hole_exprs.iter()) {
+                    if arg.contains_asset() {
+                        return Err(CtfeError::InvalidOperation {
+                            origin,
+                            message:
+                                "`core::asset::Asset` handle cannot be spliced into `quote template`"
+                                    .into(),
+                        }
+                        .into());
+                    }
+                    let hole = arg.materialize(self.db);
+                    let hole_scopes = sem_const_open_scopes(self.db, hole);
+                    if !hole_scopes.is_empty() {
+                        open_scopes = merge_open_scopes(&[&open_scopes, &hole_scopes]);
+                    }
+                    materialized_holes.push(hole);
+                    hole_sites.push(body.map(|b| SourceSiteHandle {
+                        site: Some((b, hole_expr)),
+                    }));
+                }
+                let mut chunk_bytes = Vec::with_capacity(chunks.len());
+                let mut total_bytes = 0usize;
+                for chunk in chunks.iter() {
+                    let raw = chunk.data(self.db).as_bytes();
+                    total_bytes = total_bytes.saturating_add(raw.len());
+                    chunk_bytes.push(raw.to_vec().into_boxed_slice());
+                }
+                self.charge_scan_bytes(total_bytes, origin)?;
+                Ok(CtfeValue::Value(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Template(TemplateData::new(TemplateDataInner {
+                        chunks: chunk_bytes.into_boxed_slice(),
+                        holes: materialized_holes.into_boxed_slice(),
+                        hole_sites: hole_sites.into_boxed_slice(),
+                        open_scopes,
+                    })),
+                )))
+            }
             SExpr::ArrayRepeat { ty, value } => {
                 let CtfeValue::Value(value) = self.read_operand(frame_idx, value, origin)? else {
                     return Err(CtfeError::InvalidBorrow { origin }.into());
@@ -5863,7 +5918,1119 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     )),
                 ))
             }
+            MetaExternIntrinsic::CodeFragmentKind => {
+                let [code_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let code = self.expect_code_value(code_arg, origin)?;
+                let scope = instance.key(self.db).owner(self.db).scope();
+                let variant_name = Self::code_fragment_kind_name(code.data());
+                self.make_core_enum_unit(
+                    scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::CODE_FRAGMENT_KIND_ENUM_SPEC,
+                    variant_name,
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            MetaExternIntrinsic::TemplateOf => {
+                let [code_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let code = self.expect_code_value(code_arg, origin)?;
+                let scope = instance.key(self.db).owner(self.db).scope();
+                if matches!(code.data(), CodeData::Quote { .. }) {
+                    let view = crate::core::meta::build_template_view(self.db, &code)
+                        .map_err(|message| CtfeError::InvalidOperation { origin, message })?;
+                    let view_ty = crate::analysis::ty::core_contract::resolve_canonical_struct(
+                        self.db,
+                        scope,
+                        crate::analysis::ty::core_contract::TEMPLATE_VIEW_SPEC,
+                    )
+                    .map(|s| {
+                        TyId::adt(
+                            self.db,
+                            crate::analysis::ty::adt_def::AdtRef::Struct(s).as_adt(self.db),
+                        )
+                    })
+                    .ok_or_else(|| CtfeError::InvalidOperation {
+                        origin,
+                        message: "core library contract mismatch: missing `TemplateView`".into(),
+                    })?;
+                    let payload = CtfeConstValue::meta(view_ty, MetaValue::TemplateView(view));
+                    self.make_core_enum_payload(
+                        scope,
+                        result_ty,
+                        &crate::analysis::ty::core_contract::TEMPLATE_INSPECT_ENUM_SPEC,
+                        "Authored",
+                        payload,
+                        origin,
+                    )
+                    .map_err(Into::into)
+                } else {
+                    let kind_ty = crate::analysis::ty::core_contract::resolve_and_validate_enum(
+                        self.db,
+                        scope,
+                        &crate::analysis::ty::core_contract::CODE_FRAGMENT_KIND_ENUM_SPEC,
+                    )
+                    .map_err(|message| CtfeError::InvalidOperation { origin, message })?
+                    .ty;
+                    let kind_val = self.make_core_enum_unit(
+                        scope,
+                        kind_ty,
+                        &crate::analysis::ty::core_contract::CODE_FRAGMENT_KIND_ENUM_SPEC,
+                        Self::code_fragment_kind_name(code.data()),
+                        origin,
+                    )?;
+                    self.make_core_enum_payload(
+                        scope,
+                        result_ty,
+                        &crate::analysis::ty::core_contract::TEMPLATE_INSPECT_ENUM_SPEC,
+                        "NoAuthoredTemplate",
+                        kind_val,
+                        origin,
+                    )
+                    .map_err(Into::into)
+                }
+            }
+            MetaExternIntrinsic::TemplateCodeCategory => {
+                let [view_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let view = self.expect_template_view(view_arg, origin)?;
+                let scope = instance.key(self.db).owner(self.db).scope();
+                self.make_core_enum_unit(
+                    scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::CODE_CATEGORY_ENUM_SPEC,
+                    view.kind.core_marker_name(),
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            MetaExternIntrinsic::TemplateSite => {
+                let [view_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let view = self.expect_template_view(view_arg, origin)?;
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::SourceSite(crate::core::meta::SourceSiteHandle {
+                        site: Some((view.body, view.quote_expr)),
+                    }),
+                ))
+            }
+            MetaExternIntrinsic::TemplateChunkCount => {
+                let [view_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let view = self.expect_template_view(view_arg, origin)?;
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(view.chunks.len()),
+                ))
+            }
+            MetaExternIntrinsic::TemplateChunkLen => {
+                let [view_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let view = self.expect_template_view(view_arg, origin)?;
+                let idx = self.expect_usize_const(idx_arg, origin)?;
+                let Some(chunk) = view.chunks.get(idx) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(chunk.len()),
+                ))
+            }
+            MetaExternIntrinsic::TemplateChunkByteAt => {
+                let [view_arg, chunk_idx_arg, byte_idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let view = self.expect_template_view(view_arg, origin)?;
+                let chunk_idx = self.expect_usize_const(chunk_idx_arg, origin)?;
+                let byte_idx = self.expect_usize_const(byte_idx_arg, origin)?;
+                let Some(&byte) = view.chunks.get(chunk_idx).and_then(|c| c.get(byte_idx)) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(byte)))
+            }
+            MetaExternIntrinsic::TemplateHoleCount => {
+                let [view_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let view = self.expect_template_view(view_arg, origin)?;
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(view.holes.len()),
+                ))
+            }
+            MetaExternIntrinsic::TemplateHole => {
+                let [view_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let view = self.expect_template_view(view_arg, origin)?;
+                let idx = self.expect_usize_const(idx_arg, origin)?;
+                if idx >= view.holes.len() {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                }
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::TemplateHole(crate::core::meta::TemplateHoleHandle {
+                        view,
+                        index: idx,
+                    }),
+                ))
+            }
+            MetaExternIntrinsic::TemplateHoleOrdinal => {
+                let [hole_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let hole = self.expect_template_hole(hole_arg, origin)?;
+                let Some(meta) = hole.view.holes.get(hole.index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(meta.ordinal),
+                ))
+            }
+            MetaExternIntrinsic::TemplateHoleIsSpread => {
+                let [hole_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let hole = self.expect_template_hole(hole_arg, origin)?;
+                let Some(meta) = hole.view.holes.get(hole.index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::bool(meta.is_spread))
+            }
+            MetaExternIntrinsic::TemplateHoleExpected => {
+                use crate::core::meta::QuoteHoleExpect;
+                let [hole_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let hole = self.expect_template_hole(hole_arg, origin)?;
+                let Some(meta) = hole.view.holes.get(hole.index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let scope = instance.key(self.db).owner(self.db).scope();
+                let spec = &crate::analysis::ty::core_contract::FE_HOLE_EXPECT_ENUM_SPEC;
+                match meta.expected {
+                    QuoteHoleExpect::Ident => {
+                        self.make_core_enum_unit(scope, result_ty, spec, "Ident", origin)
+                    }
+                    QuoteHoleExpect::Expr => {
+                        self.make_core_enum_unit(scope, result_ty, spec, "Expr", origin)
+                    }
+                    QuoteHoleExpect::StmtOrExpr | QuoteHoleExpect::BlockTopLevel => {
+                        self.make_core_enum_unit(scope, result_ty, spec, "StmtOrExpr", origin)
+                    }
+                    QuoteHoleExpect::Item => {
+                        self.make_core_enum_unit(scope, result_ty, spec, "Item", origin)
+                    }
+                    QuoteHoleExpect::Type => {
+                        self.make_core_enum_unit(scope, result_ty, spec, "Type", origin)
+                    }
+                    QuoteHoleExpect::TypeHead => {
+                        self.make_core_enum_unit(scope, result_ty, spec, "TypeHead", origin)
+                    }
+                    QuoteHoleExpect::Pat => {
+                        self.make_core_enum_unit(scope, result_ty, spec, "Pat", origin)
+                    }
+                    QuoteHoleExpect::Arm => {
+                        self.make_core_enum_unit(scope, result_ty, spec, "Arm", origin)
+                    }
+                    QuoteHoleExpect::FieldAccess => {
+                        self.make_core_enum_unit(scope, result_ty, spec, "FieldAccess", origin)
+                    }
+                    QuoteHoleExpect::Spread(kind) => {
+                        let cat_ty = crate::analysis::ty::core_contract::resolve_and_validate_enum(
+                            self.db,
+                            scope,
+                            &crate::analysis::ty::core_contract::CODE_CATEGORY_ENUM_SPEC,
+                        )
+                        .map_err(|message| CtfeError::InvalidOperation { origin, message })?
+                        .ty;
+                        let cat_val = self.make_core_enum_unit(
+                            scope,
+                            cat_ty,
+                            &crate::analysis::ty::core_contract::CODE_CATEGORY_ENUM_SPEC,
+                            kind.core_marker_name(),
+                            origin,
+                        )?;
+                        self.make_core_enum_payload(
+                            scope, result_ty, spec, "Spread", cat_val, origin,
+                        )
+                    }
+                }
+                .map_err(Into::into)
+            }
+            MetaExternIntrinsic::TemplateHoleValueKind => {
+                let [hole_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let hole = self.expect_template_hole(hole_arg, origin)?;
+                let Some(meta) = hole.view.holes.get(hole.index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let scope = instance.key(self.db).owner(self.db).scope();
+                let spec = &crate::analysis::ty::core_contract::FE_HOLE_VALUE_KIND_ENUM_SPEC;
+                match meta.value.value(self.db) {
+                    SemConstValue::Meta {
+                        value: MetaValue::Ident(_),
+                        ..
+                    } => self.make_core_enum_unit(scope, result_ty, spec, "Ident", origin),
+                    SemConstValue::Meta {
+                        value: MetaValue::Field(_),
+                        ..
+                    } => self.make_core_enum_unit(scope, result_ty, spec, "Field", origin),
+                    SemConstValue::Type(_) => {
+                        self.make_core_enum_unit(scope, result_ty, spec, "Type", origin)
+                    }
+                    SemConstValue::Meta {
+                        value: MetaValue::Code(code),
+                        ..
+                    } => {
+                        let cat_ty = crate::analysis::ty::core_contract::resolve_and_validate_enum(
+                            self.db,
+                            scope,
+                            &crate::analysis::ty::core_contract::CODE_CATEGORY_ENUM_SPEC,
+                        )
+                        .map_err(|message| CtfeError::InvalidOperation { origin, message })?
+                        .ty;
+                        let cat_val = self.make_core_enum_unit(
+                            scope,
+                            cat_ty,
+                            &crate::analysis::ty::core_contract::CODE_CATEGORY_ENUM_SPEC,
+                            code.kind().core_marker_name(),
+                            origin,
+                        )?;
+                        self.make_core_enum_payload(scope, result_ty, spec, "Code", cat_val, origin)
+                    }
+                    SemConstValue::Scalar {
+                        value: SemConstScalar::Bool(_),
+                        ..
+                    } => self.make_core_enum_unit(scope, result_ty, spec, "Bool", origin),
+                    SemConstValue::Scalar {
+                        value: SemConstScalar::Int { .. },
+                        ..
+                    } => self.make_core_enum_unit(scope, result_ty, spec, "Int", origin),
+                    SemConstValue::Scalar {
+                        ty,
+                        value: SemConstScalar::Bytes(_),
+                    } if ty.is_string(self.db) || ty.is_core_dyn_string(self.db) => {
+                        self.make_core_enum_unit(scope, result_ty, spec, "Str", origin)
+                    }
+                    _ => self.make_core_enum_unit(scope, result_ty, spec, "Other", origin),
+                }
+                .map_err(Into::into)
+            }
+            MetaExternIntrinsic::TemplateHoleSite => {
+                let [hole_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let hole = self.expect_template_hole(hole_arg, origin)?;
+                let Some(meta) = hole.view.holes.get(hole.index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::SourceSite(crate::core::meta::SourceSiteHandle {
+                        site: Some((hole.view.body, meta.hole_expr)),
+                    }),
+                ))
+            }
+            MetaExternIntrinsic::TemplateHoleAsIdent => {
+                let [hole_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let hole = self.expect_template_hole(hole_arg, origin)?;
+                let Some(meta) = hole.view.holes.get(hole.index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let SemConstValue::Meta {
+                    value: MetaValue::Ident(ident),
+                    ..
+                } = meta.value.value(self.db)
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "template hole does not contain an `Ident`".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Ident(ident.clone()),
+                ))
+            }
+            MetaExternIntrinsic::TemplateHoleAsField => {
+                let [hole_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let hole = self.expect_template_hole(hole_arg, origin)?;
+                let Some(meta) = hole.view.holes.get(hole.index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let SemConstValue::Meta {
+                    value: MetaValue::Field(field),
+                    ..
+                } = meta.value.value(self.db)
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "template hole does not contain a `Field`".into(),
+                    }
+                    .into());
+                };
+                let caller_scope = self.reflection_caller_scope(instance);
+                self.check_template_field_visible(field, caller_scope, origin)?;
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Field(field.clone()),
+                ))
+            }
+            MetaExternIntrinsic::TemplateHoleAsType => {
+                let [hole_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let hole = self.expect_template_hole(hole_arg, origin)?;
+                let Some(meta) = hole.view.holes.get(hole.index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let SemConstValue::Type(ty_val) = meta.value.value(self.db) else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "template hole does not contain a `Type`".into(),
+                    }
+                    .into());
+                };
+                let caller_scope = self.reflection_caller_scope(instance);
+                self.check_template_type_visible(ty_val.represented, caller_scope, origin)?;
+                Ok(CtfeConstValue {
+                    kind: CtfeConstKind::Type(*ty_val),
+                })
+            }
+            MetaExternIntrinsic::TemplateHoleMatchesCode => {
+                let [hole_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let hole = self.expect_template_hole(hole_arg, origin)?;
+                let Some(meta) = hole.view.holes.get(hole.index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let Some(&target_marker) = instance
+                    .key(self.db)
+                    .subst(self.db)
+                    .mapping(self.db)
+                    .as_ref()
+                    .and_then(|m| m.values().first())
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "`try_code` requires a `Code<K>` category parameter".into(),
+                    }
+                    .into());
+                };
+                let expected_kind =
+                    crate::core::meta::code_kind_from_marker_ty(self.db, target_marker);
+                let matches = matches!(
+                    (expected_kind, meta.value.value(self.db)),
+                    (
+                        Some(expected),
+                        SemConstValue::Meta {
+                            value: MetaValue::Code(code),
+                            ..
+                        }
+                    ) if code.kind() == expected
+                );
+                Ok(CtfeConstValue::bool(matches))
+            }
+            MetaExternIntrinsic::TemplateHoleAsCode => {
+                let [hole_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let hole = self.expect_template_hole(hole_arg, origin)?;
+                let Some(meta) = hole.view.holes.get(hole.index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let Some(expected_kind) = code_kind_from_ty(self.db, result_ty) else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "`as_code` requires a `core::meta::Code<K>` result type".into(),
+                    }
+                    .into());
+                };
+                let SemConstValue::Meta {
+                    value: MetaValue::Code(code),
+                    ..
+                } = meta.value.value(self.db)
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "template hole does not contain a `Code<K>` fragment".into(),
+                    }
+                    .into());
+                };
+                if code.kind() != expected_kind {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: format!(
+                            "template hole contains `Code<{:?}>`, expected `Code<{expected_kind:?}>`",
+                            code.kind()
+                        ),
+                    }
+                    .into());
+                }
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Code(code.clone()),
+                ))
+            }
+            MetaExternIntrinsic::TemplateHoleAsBool => {
+                let [hole_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let hole = self.expect_template_hole(hole_arg, origin)?;
+                let Some(meta) = hole.view.holes.get(hole.index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let SemConstValue::Scalar {
+                    value: SemConstScalar::Bool(b),
+                    ..
+                } = meta.value.value(self.db)
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "template hole does not contain a `bool`".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::bool(*b))
+            }
+            MetaExternIntrinsic::TemplateHoleFitsUsize => {
+                let [hole_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let hole = self.expect_template_hole(hole_arg, origin)?;
+                let Some(meta) = hole.view.holes.get(hole.index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let fits = matches!(
+                    meta.value.value(self.db),
+                    SemConstValue::Scalar {
+                        value: SemConstScalar::Int { value },
+                        ..
+                    } if self.bigint_fits_target_usize(value)
+                );
+                Ok(CtfeConstValue::bool(fits))
+            }
+            MetaExternIntrinsic::TemplateHoleAsUsize => {
+                let [hole_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let hole = self.expect_template_hole(hole_arg, origin)?;
+                let Some(meta) = hole.view.holes.get(hole.index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let SemConstValue::Scalar {
+                    value: SemConstScalar::Int { value },
+                    ..
+                } = meta.value.value(self.db)
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "template hole does not contain an integer".into(),
+                    }
+                    .into());
+                };
+                if !self.bigint_fits_target_usize(value) {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                }
+                Ok(CtfeConstValue::int(self.db, result_ty, value.clone()))
+            }
+            MetaExternIntrinsic::TemplateHoleStrLen => {
+                let [hole_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let hole = self.expect_template_hole(hole_arg, origin)?;
+                let Some(meta) = hole.view.holes.get(hole.index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let SemConstValue::Scalar {
+                    ty,
+                    value: SemConstScalar::Bytes(bytes),
+                } = meta.value.value(self.db)
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "template hole does not contain a string".into(),
+                    }
+                    .into());
+                };
+                if !ty.is_string(self.db) && !ty.is_core_dyn_string(self.db) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "template hole does not contain a string".into(),
+                    }
+                    .into());
+                }
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(bytes.len()),
+                ))
+            }
+            MetaExternIntrinsic::TemplateHoleStrByteAt => {
+                let [hole_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let hole = self.expect_template_hole(hole_arg, origin)?;
+                let idx = self.expect_usize_const(idx_arg, origin)?;
+                let Some(meta) = hole.view.holes.get(hole.index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let SemConstValue::Scalar {
+                    ty,
+                    value: SemConstScalar::Bytes(bytes),
+                } = meta.value.value(self.db)
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "template hole does not contain a string".into(),
+                    }
+                    .into());
+                };
+                if !ty.is_string(self.db) && !ty.is_core_dyn_string(self.db) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "template hole does not contain a string".into(),
+                    }
+                    .into());
+                }
+                let Some(&byte) = bytes.get(idx) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(byte)))
+            }
+            MetaExternIntrinsic::TemplateEmpty => Ok(CtfeConstValue::meta(
+                result_ty,
+                MetaValue::Template(crate::core::meta::TemplateData::new(
+                    crate::core::meta::TemplateDataInner {
+                        chunks: Box::new([Box::new([])]),
+                        holes: Box::new([]),
+                        hole_sites: Box::new([]),
+                        open_scopes: Box::new([]),
+                    },
+                )),
+            )),
+            MetaExternIntrinsic::TemplateText | MetaExternIntrinsic::TemplateTextRange => {
+                let (bytes_arg, slice) = match (kind, args) {
+                    (MetaExternIntrinsic::TemplateText, [bytes_arg]) => (bytes_arg, None),
+                    (MetaExternIntrinsic::TemplateTextRange, [bytes_arg, start, end]) => (
+                        bytes_arg,
+                        Some((
+                            self.expect_usize_const(start, origin)?,
+                            self.expect_usize_const(end, origin)?,
+                        )),
+                    ),
+                    _ => return Err(CtfeError::NotConstEvaluable { origin }.into()),
+                };
+                let raw = self.expect_byte_array_const(bytes_arg, origin)?;
+                let sub = match slice {
+                    Some((start, end)) => {
+                        if start > end || end > raw.len() {
+                            return Err(CtfeError::OutOfBounds { origin }.into());
+                        }
+                        raw[start..end].to_vec()
+                    }
+                    None => raw,
+                };
+                self.charge_scan_bytes(sub.len(), origin)?;
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Template(crate::core::meta::TemplateData::new(
+                        crate::core::meta::TemplateDataInner {
+                            chunks: Box::new([sub.into_boxed_slice()]),
+                            holes: Box::new([]),
+                            hole_sites: Box::new([]),
+                            open_scopes: Box::new([]),
+                        },
+                    )),
+                ))
+            }
+            MetaExternIntrinsic::TemplateAsset => {
+                let [asset_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let file = self.expect_asset_file(asset_arg, origin)?;
+                let bytes = self.asset_bytes(file).to_vec().into_boxed_slice();
+                self.charge_scan_bytes(bytes.len(), origin)?;
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Template(crate::core::meta::TemplateData::new(
+                        crate::core::meta::TemplateDataInner {
+                            chunks: Box::new([bytes]),
+                            holes: Box::new([]),
+                            hole_sites: Box::new([]),
+                            open_scopes: Box::new([]),
+                        },
+                    )),
+                ))
+            }
+            MetaExternIntrinsic::TemplateHoleNew => {
+                let [hole_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                if hole_arg.contains_asset() {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "`core::asset::Asset` handle cannot be stored in `Template<H>`"
+                            .into(),
+                    }
+                    .into());
+                }
+                let hole = hole_arg.materialize(self.db);
+                let open_scopes =
+                    crate::core::meta::sem_const_open_scopes(self.db, hole).into_boxed_slice();
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Template(crate::core::meta::TemplateData::new(
+                        crate::core::meta::TemplateDataInner {
+                            chunks: Box::new([Box::new([]), Box::new([])]),
+                            holes: Box::new([hole]),
+                            hole_sites: Box::new([None]),
+                            open_scopes,
+                        },
+                    )),
+                ))
+            }
+            MetaExternIntrinsic::TemplateAppend => {
+                let [lhs_arg, rhs_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let lhs = self.expect_template_data(lhs_arg, origin)?;
+                let rhs = self.expect_template_data(rhs_arg, origin)?;
+                if lhs.chunks.len() != lhs.holes.len() + 1
+                    || rhs.chunks.len() != rhs.holes.len() + 1
+                {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "corrupt `Template` chunk/hole count".into(),
+                    }
+                    .into());
+                }
+                let new_holes = lhs.holes.len().saturating_add(rhs.holes.len());
+                let new_chunks = lhs
+                    .chunks
+                    .len()
+                    .saturating_add(rhs.chunks.len().saturating_sub(1));
+                let budgets = super::limits::current_generation_budgets();
+                if new_holes > budgets.max_code_nodes
+                    || new_chunks > budgets.max_code_nodes.saturating_add(1)
+                {
+                    return Err(CtfeError::LimitExceeded(Box::new(
+                        super::limits::ExhaustionCause::new(
+                            super::limits::ExhaustionPhase::QuoteConstruction,
+                            super::limits::ExhaustionMetric::CodeNodes,
+                            new_holes.max(new_chunks),
+                            budgets.max_code_nodes,
+                            origin,
+                        ),
+                    ))
+                    .into());
+                }
+                let total_bytes = lhs
+                    .chunks
+                    .iter()
+                    .chain(rhs.chunks.iter())
+                    .fold(0usize, |acc, c| acc.saturating_add(c.len()));
+                let total_items = lhs
+                    .chunks
+                    .len()
+                    .saturating_add(rhs.chunks.len())
+                    .saturating_add(lhs.holes.len())
+                    .saturating_add(rhs.holes.len())
+                    .saturating_add(lhs.hole_sites.len())
+                    .saturating_add(rhs.hole_sites.len());
+                self.charge_scan_bytes(
+                    total_bytes.saturating_add(total_items.saturating_mul(64)),
+                    origin,
+                )?;
+                let mut chunks = Vec::with_capacity(new_chunks);
+                chunks.extend(lhs.chunks[..lhs.chunks.len() - 1].iter().cloned());
+                let mut merged = Vec::with_capacity(
+                    lhs.chunks.last().map_or(0, |c| c.len())
+                        + rhs.chunks.first().map_or(0, |c| c.len()),
+                );
+                merged.extend_from_slice(lhs.chunks.last().unwrap());
+                merged.extend_from_slice(rhs.chunks.first().unwrap());
+                chunks.push(merged.into_boxed_slice());
+                chunks.extend(rhs.chunks[1..].iter().cloned());
+                let mut holes = Vec::with_capacity(new_holes);
+                holes.extend(lhs.holes.iter().copied());
+                holes.extend(rhs.holes.iter().copied());
+                let mut hole_sites =
+                    Vec::with_capacity(lhs.hole_sites.len() + rhs.hole_sites.len());
+                hole_sites.extend(lhs.hole_sites.iter().copied());
+                hole_sites.extend(rhs.hole_sites.iter().copied());
+                let open_scopes = merge_open_scopes(&[&lhs.open_scopes, &rhs.open_scopes]);
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Template(crate::core::meta::TemplateData::new(
+                        crate::core::meta::TemplateDataInner {
+                            chunks: chunks.into_boxed_slice(),
+                            holes: holes.into_boxed_slice(),
+                            hole_sites: hole_sites.into_boxed_slice(),
+                            open_scopes,
+                        },
+                    )),
+                ))
+            }
+            MetaExternIntrinsic::TemplateDataChunkCount => {
+                let [tmpl_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let tmpl = self.expect_template_data(tmpl_arg, origin)?;
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(tmpl.chunks.len()),
+                ))
+            }
+            MetaExternIntrinsic::TemplateDataChunkLen => {
+                let [tmpl_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let tmpl = self.expect_template_data(tmpl_arg, origin)?;
+                let idx = self.expect_usize_const(idx_arg, origin)?;
+                let Some(chunk) = tmpl.chunks.get(idx) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(chunk.len()),
+                ))
+            }
+            MetaExternIntrinsic::TemplateDataChunkByteAt => {
+                let [tmpl_arg, chunk_idx_arg, byte_idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let tmpl = self.expect_template_data(tmpl_arg, origin)?;
+                let chunk_idx = self.expect_usize_const(chunk_idx_arg, origin)?;
+                let byte_idx = self.expect_usize_const(byte_idx_arg, origin)?;
+                let Some(&byte) = tmpl.chunks.get(chunk_idx).and_then(|c| c.get(byte_idx)) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(byte)))
+            }
+            MetaExternIntrinsic::TemplateDataHoleCount => {
+                let [tmpl_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let tmpl = self.expect_template_data(tmpl_arg, origin)?;
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(tmpl.holes.len()),
+                ))
+            }
+            MetaExternIntrinsic::TemplateDataHoleAt => {
+                let [tmpl_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let tmpl = self.expect_template_data(tmpl_arg, origin)?;
+                let idx = self.expect_usize_const(idx_arg, origin)?;
+                let Some(&hole) = tmpl.holes.get(idx) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                self.decode_sem_const_charged(hole, origin)
+            }
+            MetaExternIntrinsic::TemplateDataHoleSite => {
+                let [tmpl_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let tmpl = self.expect_template_data(tmpl_arg, origin)?;
+                let idx = self.expect_usize_const(idx_arg, origin)?;
+                let Some(&site) = tmpl.hole_sites.get(idx) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::SourceSite(
+                        site.unwrap_or(crate::core::meta::SourceSiteHandle { site: None }),
+                    ),
+                ))
+            }
         }
+    }
+
+    fn decode_sem_const_charged(
+        &mut self,
+        value: SemConstId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeConstValue<'db>> {
+        self.charge_scan_bytes(64, origin)?;
+        let kind = match value.value(self.db) {
+            SemConstValue::Unit => CtfeConstKind::Unit,
+            SemConstValue::Type(ty) => CtfeConstKind::Type(*ty),
+            SemConstValue::Meta { ty, value } => CtfeConstKind::Meta {
+                ty: *ty,
+                value: value.clone(),
+            },
+            SemConstValue::Scalar {
+                value: SemConstScalar::Bool(value),
+                ..
+            } => CtfeConstKind::Bool(*value),
+            SemConstValue::Scalar {
+                ty,
+                value: SemConstScalar::Int { value },
+            } => CtfeConstKind::Int {
+                ty: *ty,
+                value: CtfeInt::from_bigint(self.db, *ty, value.clone()),
+            },
+            SemConstValue::Scalar {
+                ty,
+                value: SemConstScalar::Bytes(bytes),
+            } => {
+                self.charge_scan_bytes(bytes.len(), origin)?;
+                CtfeConstKind::Bytes {
+                    ty: *ty,
+                    bytes: Rc::from(bytes.as_slice()),
+                }
+            }
+            SemConstValue::Tuple { ty, elems } => {
+                let mut out = Vec::with_capacity(elems.len());
+                for &elem in elems.iter() {
+                    out.push(self.decode_sem_const_charged(elem, origin)?);
+                }
+                CtfeConstKind::Tuple {
+                    ty: *ty,
+                    elems: Rc::from(out),
+                }
+            }
+            SemConstValue::Array { ty, elems } => {
+                let mut out = Vec::with_capacity(elems.len());
+                for &elem in elems.iter() {
+                    out.push(self.decode_sem_const_charged(elem, origin)?);
+                }
+                CtfeConstKind::Array {
+                    ty: *ty,
+                    elems: Rc::from(out),
+                }
+            }
+            SemConstValue::Struct { ty, fields } => {
+                let mut out = Vec::with_capacity(fields.len());
+                for &field in fields.iter() {
+                    out.push(self.decode_sem_const_charged(field, origin)?);
+                }
+                CtfeConstKind::Struct {
+                    ty: *ty,
+                    fields: Rc::from(out),
+                }
+            }
+            SemConstValue::Enum {
+                ty,
+                variant,
+                fields,
+            } => {
+                let mut out = Vec::with_capacity(fields.len());
+                for &field in fields.iter() {
+                    out.push(self.decode_sem_const_charged(field, origin)?);
+                }
+                CtfeConstKind::Enum {
+                    ty: *ty,
+                    variant: *variant,
+                    fields: Rc::from(out),
+                }
+            }
+            SemConstValue::Description(..) => unreachable!("template hole value is dependent"),
+        };
+        Ok(CtfeConstValue { kind })
+    }
+
+    fn bigint_fits_target_usize(&self, value: &BigInt) -> bool {
+        if value.sign() == num_bigint::Sign::Minus {
+            return false;
+        }
+        let Some((bits, _)) = int_ty_shape(self.db, TyId::usize(self.db)) else {
+            return false;
+        };
+        value.bits() <= u64::from(bits)
+    }
+
+    fn code_fragment_kind_name(data: &crate::core::meta::CodeData<'db>) -> &'static str {
+        use crate::core::meta::CodeData;
+        match data {
+            CodeData::Empty => "Empty",
+            CodeData::Append(..) => "Append",
+            CodeData::InitElem(..) => "InitElem",
+            CodeData::Quote { .. } => "Quote",
+            CodeData::StringLiteral(..) => "StringLiteral",
+            CodeData::Construct { .. } => "Construct",
+            CodeData::ConstructVariant { .. } => "ConstructVariant",
+            CodeData::ScopedBinding { .. } => "ScopedBinding",
+            CodeData::PatScope { .. } => "PatScope",
+            CodeData::PatScopeField { .. } => "PatScopeField",
+            CodeData::ClosedScope { .. } => "ClosedScope",
+        }
+    }
+
+    fn make_core_enum_unit(
+        &self,
+        scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        result_ty: TyId<'db>,
+        spec: &crate::analysis::ty::core_contract::CoreEnumSpec,
+        variant_name: &'static str,
+        origin: SemOrigin<'db>,
+    ) -> Result<CtfeConstValue<'db>, CtfeError<'db>> {
+        let contract =
+            crate::analysis::ty::core_contract::resolve_and_validate_enum(self.db, scope, spec)
+                .map_err(|message| CtfeError::InvalidOperation { origin, message })?;
+        if result_ty.as_enum(self.db) != Some(contract.enum_def) {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: format!(
+                    "core library contract mismatch: expected `{}`",
+                    spec.item.item_name
+                ),
+            });
+        }
+        let idx = self.contract_variant_index(&contract, variant_name, origin)?;
+        Ok(CtfeConstValue::enum_(result_ty, idx, Vec::new()))
+    }
+
+    fn make_core_enum_payload(
+        &self,
+        scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        result_ty: TyId<'db>,
+        spec: &crate::analysis::ty::core_contract::CoreEnumSpec,
+        variant_name: &'static str,
+        payload: CtfeConstValue<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<CtfeConstValue<'db>, CtfeError<'db>> {
+        let contract =
+            crate::analysis::ty::core_contract::resolve_and_validate_enum(self.db, scope, spec)
+                .map_err(|message| CtfeError::InvalidOperation { origin, message })?;
+        if result_ty.as_enum(self.db) != Some(contract.enum_def) {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: format!(
+                    "core library contract mismatch: expected `{}`",
+                    spec.item.item_name
+                ),
+            });
+        }
+        let idx = self.contract_variant_index(&contract, variant_name, origin)?;
+        Ok(CtfeConstValue::enum_(result_ty, idx, vec![payload]))
+    }
+
+    fn expect_template_view(
+        &self,
+        value: &CtfeConstValue<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<crate::core::meta::TemplateViewHandle<'db>, CtfeError<'db>> {
+        match value.materialize(self.db).value(self.db) {
+            SemConstValue::Meta {
+                value: crate::core::meta::MetaValue::TemplateView(view),
+                ..
+            } => Ok(view.clone()),
+            _ => Err(CtfeError::NotConstEvaluable { origin }),
+        }
+    }
+
+    fn expect_template_hole(
+        &self,
+        value: &CtfeConstValue<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<crate::core::meta::TemplateHoleHandle<'db>, CtfeError<'db>> {
+        match value.materialize(self.db).value(self.db) {
+            SemConstValue::Meta {
+                value: crate::core::meta::MetaValue::TemplateHole(hole),
+                ..
+            } => Ok(hole.clone()),
+            _ => Err(CtfeError::NotConstEvaluable { origin }),
+        }
+    }
+
+    fn expect_template_data(
+        &self,
+        value: &CtfeConstValue<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<crate::core::meta::TemplateData<'db>, CtfeError<'db>> {
+        match value.materialize(self.db).value(self.db) {
+            SemConstValue::Meta {
+                value: crate::core::meta::MetaValue::Template(data),
+                ..
+            } => Ok(data.clone()),
+            _ => Err(CtfeError::NotConstEvaluable { origin }),
+        }
+    }
+
+    fn check_template_field_visible(
+        &mut self,
+        field: &crate::core::meta::FieldHandle<'db>,
+        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), CtfeError<'db>> {
+        use crate::analysis::name_resolution::is_ty_visible_from;
+        use crate::core::meta::FieldOwner;
+
+        let (owner_ty, variant) = match &field.owner {
+            FieldOwner::Struct(ty) | FieldOwner::Tuple(ty) => (*ty, None),
+            FieldOwner::Variant(v) => (v.enum_ty, Some(v.index)),
+        };
+        if !is_ty_visible_from(self.db, owner_ty, caller_scope) {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "cannot inspect private field in template hole".into(),
+            });
+        }
+        let visible = self.visible_field_index(owner_ty, variant, caller_scope, origin)?;
+        if !visible.visible.contains(&field.index) {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "cannot inspect private field in template hole".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn check_template_type_visible(
+        &self,
+        ty: TyId<'db>,
+        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), CtfeError<'db>> {
+        use crate::analysis::name_resolution::is_ty_visible_from;
+
+        let mut stack = vec![ty];
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            if !is_ty_visible_from(self.db, cur, caller_scope) {
+                return Err(CtfeError::InvalidOperation {
+                    origin,
+                    message: "cannot inspect private type in template hole".into(),
+                });
+            }
+            let (base, args) = cur.decompose_ty_app(self.db);
+            if base != cur {
+                stack.push(base);
+            }
+            stack.extend(args.iter().copied());
+        }
+        Ok(())
     }
 
     fn expect_field_handle(
@@ -6134,6 +7301,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 })?;
                 return Ok(Some(owner.attr_span(index)));
             }
+            (
+                "Site",
+                SemConstValue::Meta {
+                    value: MetaValue::SourceSite(site),
+                    ..
+                },
+            ) => match site.site {
+                Some((body, expr)) => return Ok(Some(expr.span(body).into())),
+                None => return Ok(call_site),
+            },
             _ => return Err(invalid()),
         };
         Ok(declaration.map(ReflectedDeclaration::span))
@@ -6466,9 +7643,25 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         while let Some(cur) = stack.pop() {
             match &cur.kind {
                 CtfeConstKind::Meta { value, .. } => {
-                    if let crate::core::meta::MetaValue::Code(code) = value
-                        && code.contains_open_scope(scope_id)
-                    {
+                    use crate::core::meta::MetaValue;
+                    let found = match value {
+                        MetaValue::Code(code) => code.contains_open_scope(scope_id),
+                        MetaValue::TemplateView(view) => {
+                            view.open_scopes.binary_search(&scope_id).is_ok()
+                        }
+                        MetaValue::TemplateHole(hole) => {
+                            hole.view.open_scopes.binary_search(&scope_id).is_ok()
+                        }
+                        MetaValue::Template(data) => {
+                            data.open_scopes.binary_search(&scope_id).is_ok()
+                        }
+                        MetaValue::Field(_)
+                        | MetaValue::Variant(_)
+                        | MetaValue::Attr(_)
+                        | MetaValue::Ident(_)
+                        | MetaValue::SourceSite(_) => false,
+                    };
+                    if found {
                         return true;
                     }
                 }
@@ -9598,8 +10791,8 @@ const CHECK: bool uses (Reflect) = {
             mutate_core(
                 &mut db,
                 "src/meta.fe",
-                "pub enum DiagSite {\n    Call,\n    Type(Type),\n    Field(Field),\n    Variant(Variant),\n    Attr(Attr),\n}",
-                "pub enum DiagSite {\n    Attr(Attr),\n    Variant(Variant),\n    Field(Field),\n    Type(Type),\n    Call,\n}",
+                "pub enum DiagSite {\n    Call,\n    Type(Type),\n    Field(Field),\n    Variant(Variant),\n    Attr(Attr),\n    Site(SourceSite),\n}",
+                "pub enum DiagSite {\n    Site(SourceSite),\n    Attr(Attr),\n    Variant(Variant),\n    Field(Field),\n    Type(Type),\n    Call,\n}",
             );
             let file = db.new_stand_alone(
                 "reordered_e2e.fe".into(),
@@ -9638,8 +10831,8 @@ const CHECK: bool uses (Reflect) = {
             );
             let diag_contract =
                 resolve_and_validate_enum(&db, module.scope(), &DIAG_SITE_ENUM_SPEC).unwrap();
-            assert_eq!(diag_contract.variant_index("Call"), Some(VariantIndex(4)));
-            assert_eq!(diag_contract.variant_index("Type"), Some(VariantIndex(3)));
+            assert_eq!(diag_contract.variant_index("Call"), Some(VariantIndex(5)));
+            assert_eq!(diag_contract.variant_index("Type"), Some(VariantIndex(4)));
             let machine = CtfeMachine::new(&db, CtfeConfig::default());
             let call_val = CtfeConstValue::enum_(
                 diag_contract.ty,

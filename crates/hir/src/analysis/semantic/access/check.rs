@@ -893,7 +893,8 @@ impl<'a, 'db> Analysis<'a, 'db> {
             | NExpr::CodeRegionOffset { .. }
             | NExpr::CodeRegionLen { .. }
             | NExpr::ConstructType { .. }
-            | NExpr::ItemQuote { .. } => Held::new(),
+            | NExpr::ItemQuote { .. }
+            | NExpr::TemplateQuote { .. } => Held::new(),
         }
     }
 

@@ -286,6 +286,8 @@ pub enum SyntaxKind {
     ClosureExpr,
     /// Authored checked item template.
     QuoteExpr,
+    /// Target-neutral text template literal (`quote template { ... }`).
+    QuoteTemplateExpr,
     /// A provider expression embedded in a template.
     QuoteHoleExpr,
     /// `${ty}` splice in type position.
@@ -689,6 +691,7 @@ impl SyntaxKind {
             SyntaxKind::RParen => "`)`",
             SyntaxKind::Dollar => "`$`",
             SyntaxKind::QuoteExpr => "quotation",
+            SyntaxKind::QuoteTemplateExpr => "template quotation",
             SyntaxKind::QuoteHoleExpr => "quotation hole",
             SyntaxKind::QuoteHoleType => "`${...}` type splice",
             SyntaxKind::QuoteHoleArm => "`${...}` match-arm splice",

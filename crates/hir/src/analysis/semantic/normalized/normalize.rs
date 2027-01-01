@@ -296,7 +296,8 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                             | SExpr::CodeRegionOffset { .. }
                             | SExpr::CodeRegionLen { .. }
                             | SExpr::ConstructType { .. }
-                            | SExpr::ItemQuote { .. } => {}
+                            | SExpr::ItemQuote { .. }
+                            | SExpr::TemplateQuote { .. } => {}
                         }
                         if let SExpr::ReadPlace { place } = expr
                             && self.normalized_local_ty(*dst).as_view(self.db).is_some()
@@ -885,6 +886,23 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                     .into_boxed_slice();
                 NExpr::ItemQuote {
                     expression: *expression,
+                    holes: normalized_holes,
+                }
+            }
+            SExpr::TemplateQuote {
+                chunks,
+                hole_exprs,
+                holes,
+            } => {
+                let normalized_holes = holes
+                    .iter()
+                    .copied()
+                    .map(|arg| self.read_scalar_operand(block, origin, arg, None))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_boxed_slice();
+                NExpr::TemplateQuote {
+                    chunks: chunks.clone(),
+                    hole_exprs: hole_exprs.clone(),
                     holes: normalized_holes,
                 }
             }

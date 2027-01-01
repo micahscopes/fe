@@ -33,6 +33,31 @@ impl<'db> Expr<'db> {
                 Self::ItemQuote { candidates, holes }
             }
 
+            ast::ExprKind::QuoteTemplate(tmpl) => {
+                let mut chunks = Vec::new();
+                let mut holes = Vec::new();
+                let mut cur = String::new();
+                for part in tmpl.parts() {
+                    match part.kind() {
+                        ast::ExprKind::Lit(lit) => {
+                            if let Some(LitKind::String(s)) =
+                                lit.lit().and_then(|l| LitKind::lower_ast(ctxt.f_ctxt, l))
+                            {
+                                cur.push_str(s.data(ctxt.f_ctxt.db()));
+                            }
+                        }
+                        ast::ExprKind::QuoteHole(hole) => {
+                            chunks.push(StringId::new(ctxt.f_ctxt.db(), cur));
+                            cur = String::new();
+                            holes.push(Self::push_to_body_opt(ctxt, hole.expr()));
+                        }
+                        _ => {}
+                    }
+                }
+                chunks.push(StringId::new(ctxt.f_ctxt.db(), cur));
+                Self::TemplateQuote { chunks, holes }
+            }
+
             ast::ExprKind::QuoteHole(hole) => {
                 if let Some(val) = ctxt.f_ctxt.lookup_quote_hole(hole.syntax().text_range()) {
                     return ctxt.lower_frozen_hole_expr(&val);

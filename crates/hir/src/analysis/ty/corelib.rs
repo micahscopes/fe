@@ -396,6 +396,42 @@ pub(crate) enum MetaExternIntrinsic {
     OpenVariantPat,
     PatScopeField,
     ClosePatScope,
+    CodeFragmentKind,
+    TemplateOf,
+    TemplateCodeCategory,
+    TemplateSite,
+    TemplateChunkCount,
+    TemplateChunkLen,
+    TemplateChunkByteAt,
+    TemplateHoleCount,
+    TemplateHole,
+    TemplateHoleOrdinal,
+    TemplateHoleIsSpread,
+    TemplateHoleExpected,
+    TemplateHoleValueKind,
+    TemplateHoleSite,
+    TemplateHoleAsIdent,
+    TemplateHoleAsField,
+    TemplateHoleAsType,
+    TemplateHoleMatchesCode,
+    TemplateHoleAsCode,
+    TemplateHoleAsBool,
+    TemplateHoleFitsUsize,
+    TemplateHoleAsUsize,
+    TemplateHoleStrLen,
+    TemplateHoleStrByteAt,
+    TemplateEmpty,
+    TemplateText,
+    TemplateTextRange,
+    TemplateAsset,
+    TemplateHoleNew,
+    TemplateAppend,
+    TemplateDataChunkCount,
+    TemplateDataChunkLen,
+    TemplateDataChunkByteAt,
+    TemplateDataHoleCount,
+    TemplateDataHoleAt,
+    TemplateDataHoleSite,
 }
 
 #[derive(Clone, Copy)]
@@ -664,6 +700,142 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
     } else if lib_func_matches(db, func, "core::meta::__meta_close_pat_scope") {
         Some(CtfeExternIntrinsic::Meta(
             MetaExternIntrinsic::ClosePatScope,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_code_fragment_kind") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::CodeFragmentKind,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_of") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::TemplateOf))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_code_category") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateCodeCategory,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_site") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::TemplateSite))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_chunk_count") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateChunkCount,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_chunk_len") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateChunkLen,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_chunk_byte_at") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateChunkByteAt,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_hole_count") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateHoleCount,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_hole") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::TemplateHole))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_hole_ordinal") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateHoleOrdinal,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_hole_is_spread") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateHoleIsSpread,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_hole_expected") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateHoleExpected,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_hole_value_kind") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateHoleValueKind,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_hole_site") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateHoleSite,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_hole_as_ident") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateHoleAsIdent,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_hole_as_field") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateHoleAsField,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_hole_as_type") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateHoleAsType,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_hole_matches_code") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateHoleMatchesCode,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_hole_as_code") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateHoleAsCode,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_hole_as_bool") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateHoleAsBool,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_hole_fits_usize") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateHoleFitsUsize,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_hole_as_usize") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateHoleAsUsize,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_hole_str_len") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateHoleStrLen,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_hole_str_byte_at") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateHoleStrByteAt,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_empty") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateEmpty,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_text") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::TemplateText))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_text_range") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateTextRange,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_asset") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateAsset,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_hole_new") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateHoleNew,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_append") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateAppend,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_data_chunk_count") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateDataChunkCount,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_data_chunk_len") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateDataChunkLen,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_data_chunk_byte_at") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateDataChunkByteAt,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_data_hole_count") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateDataHoleCount,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_data_hole_at") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateDataHoleAt,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_template_data_hole_site") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::TemplateDataHoleSite,
         ))
     } else {
         core_numeric_const_intrinsic(db, func).map(CtfeExternIntrinsic::Numeric)

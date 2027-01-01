@@ -603,6 +603,7 @@ impl<'db> TyChecker<'db> {
             Expr::ItemQuote { candidates, holes } => {
                 self.check_item_quote(candidates, holes, expected)
             }
+            Expr::TemplateQuote { holes, .. } => self.check_template_quote(holes, expected),
         };
         self.env.leave_expr();
         // Only `ref p`, `mut p`, projection calls and a product parameter grant
@@ -2236,6 +2237,25 @@ impl<'db> TyChecker<'db> {
         let ty = code_ty_for_kind(self.db, self.env.scope(), chosen_kind)
             .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
         ExprProp::new(ty, false)
+    }
+
+    fn check_template_quote(&mut self, holes: &[ExprId], expected: TyId<'db>) -> ExprProp<'db> {
+        let Some(template_base) = crate::analysis::ty::corelib::resolve_lib_type_path(
+            self.db,
+            self.env.scope(),
+            "core::meta::Template",
+        ) else {
+            let ty = TyId::invalid(self.db, InvalidCause::Other);
+            return ExprProp::new(ty, false);
+        };
+        let expected_resolved = self.table.instantiate_to_term(expected);
+        let hole_ty = crate::core::meta::template_hole_ty_from_ty(self.db, expected_resolved)
+            .unwrap_or_else(|| self.fresh_ty());
+        for &hole_expr in holes {
+            self.check_expr(hole_expr, hole_ty);
+        }
+        let resolved_hole = self.table.instantiate_to_term(hole_ty);
+        ExprProp::new(TyId::app(self.db, template_base, resolved_hole), false)
     }
 
     fn check_with(

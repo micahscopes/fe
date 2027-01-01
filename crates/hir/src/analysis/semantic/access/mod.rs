@@ -2224,6 +2224,7 @@ fn generated_statement_callees<'a, 'db: 'a>(
                     | NExpr::IsEnumVariant { .. }
                     | NExpr::CodeRegionOffset { .. }
                     | NExpr::ItemQuote { .. }
+                    | NExpr::TemplateQuote { .. }
                     | NExpr::CodeRegionLen { .. } => {}
                 }
                 if runtime_calls {

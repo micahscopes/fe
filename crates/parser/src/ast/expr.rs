@@ -8,6 +8,7 @@ ast_node! {
     /// Use [`Self::kind`] to determine the type of expression.
     pub struct Expr,
     SK::QuoteExpr
+    | SK::QuoteTemplateExpr
     | SK::QuoteHoleExpr
     | SK::BlockExpr
     | SK::ClosureExpr
@@ -41,6 +42,9 @@ impl Expr {
     pub fn kind(&self) -> ExprKind {
         match self.syntax().kind() {
             SK::QuoteExpr => ExprKind::Quote(AstNode::cast(self.syntax().clone()).unwrap()),
+            SK::QuoteTemplateExpr => {
+                ExprKind::QuoteTemplate(AstNode::cast(self.syntax().clone()).unwrap())
+            }
             SK::QuoteHoleExpr => ExprKind::QuoteHole(AstNode::cast(self.syntax().clone()).unwrap()),
             SK::BlockExpr => ExprKind::Block(AstNode::cast(self.syntax().clone()).unwrap()),
             SK::ClosureExpr => ExprKind::Closure(AstNode::cast(self.syntax().clone()).unwrap()),
@@ -578,6 +582,7 @@ impl AugAssignExpr {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, derive_more::From, derive_more::TryInto)]
 pub enum ExprKind {
     Quote(QuoteExpr),
+    QuoteTemplate(QuoteTemplateExpr),
     QuoteHole(QuoteHoleExpr),
     Lit(LitExpr),
     Let(LetExpr),
@@ -1433,6 +1438,18 @@ impl QuoteExpr {
     /// Whether this is `quote type { .. }`.
     pub fn is_type_quote(&self) -> bool {
         support::token(self.syntax(), SK::TypeKw).is_some()
+    }
+}
+
+ast_node! {
+    /// Target-neutral text template literal `quote template { "..." ${hole} ... }`.
+    pub struct QuoteTemplateExpr,
+    SK::QuoteTemplateExpr,
+}
+impl QuoteTemplateExpr {
+    /// Returns string literal and splice hole parts in source order.
+    pub fn parts(&self) -> impl Iterator<Item = Expr> {
+        support::children(self.syntax())
     }
 }
 
