@@ -380,6 +380,9 @@ impl<'db> RegionWalk<'db> {
             Expr::ItemQuote { holes, .. } => {
                 holes.iter().for_each(|(hole, _)| self.expr(*hole, region));
             }
+            Expr::TemplateQuote { holes, .. } => {
+                holes.iter().for_each(|hole| self.expr(*hole, region));
+            }
         }
     }
 

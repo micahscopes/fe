@@ -1,6 +1,8 @@
+use super::asset::Asset
 use super::functional::Fn
 use super::marker::Copy
 use super::ops::Eq
+use super::option::Option
 pub use super::reflect::{Attr, CompileTime, Field, Reflect, Variant}
 
 struct Private {}
@@ -218,9 +220,555 @@ pub enum DiagSite {
     Field(Field),
     Variant(Variant),
     Attr(Attr),
+    Site(SourceSite),
 }
 
 impl Copy for DiagSite {}
+
+/// Opaque diagnostic anchor for a quotation or template hole origin.
+/// Compile-time-only (rejected in runtime fields, ABI, and codegen).
+pub struct SourceSite {
+    unsafe seal: Private,
+}
+
+impl Copy for SourceSite {}
+
+/// Syntactic category marker corresponding to `Code<K>`.
+pub enum CodeCategory {
+    Item,
+    Expr,
+    Pat,
+    Arm,
+    Where,
+    Init,
+    Ty,
+    TyList,
+    Params,
+    Fields,
+    PatFields,
+    Variants,
+    MsgVariants,
+    RecvArms,
+    Uses,
+    Stmts,
+}
+
+impl Copy for CodeCategory {}
+
+impl CodeCategory {
+    pub const fn tag(self) -> usize {
+        match self {
+            CodeCategory::Item => 0,
+            CodeCategory::Expr => 1,
+            CodeCategory::Pat => 2,
+            CodeCategory::Arm => 3,
+            CodeCategory::Where => 4,
+            CodeCategory::Init => 5,
+            CodeCategory::Ty => 6,
+            CodeCategory::TyList => 7,
+            CodeCategory::Params => 8,
+            CodeCategory::Fields => 9,
+            CodeCategory::PatFields => 10,
+            CodeCategory::Variants => 11,
+            CodeCategory::MsgVariants => 12,
+            CodeCategory::RecvArms => 13,
+            CodeCategory::Uses => 14,
+            CodeCategory::Stmts => 15,
+        }
+    }
+}
+
+impl Eq for CodeCategory {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Top-level representation kind of a `Code<K>` fragment.
+pub enum CodeFragmentKind {
+    Empty,
+    Append,
+    InitElem,
+    Quote,
+    StringLiteral,
+    Construct,
+    ConstructVariant,
+    ScopedBinding,
+    PatScope,
+    PatScopeField,
+    ClosedScope,
+}
+
+impl Copy for CodeFragmentKind {}
+
+impl CodeFragmentKind {
+    pub const fn tag(self) -> usize {
+        match self {
+            CodeFragmentKind::Empty => 0,
+            CodeFragmentKind::Append => 1,
+            CodeFragmentKind::InitElem => 2,
+            CodeFragmentKind::Quote => 3,
+            CodeFragmentKind::StringLiteral => 4,
+            CodeFragmentKind::Construct => 5,
+            CodeFragmentKind::ConstructVariant => 6,
+            CodeFragmentKind::ScopedBinding => 7,
+            CodeFragmentKind::PatScope => 8,
+            CodeFragmentKind::PatScopeField => 9,
+            CodeFragmentKind::ClosedScope => 10,
+        }
+    }
+}
+
+impl Eq for CodeFragmentKind {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Expected splice category of a hole inside an authored Fe `quote { ... }`.
+pub enum FeHoleExpect {
+    Ident,
+    Expr,
+    StmtOrExpr,
+    Item,
+    Type,
+    TypeHead,
+    Pat,
+    Arm,
+    FieldAccess,
+    Spread(CodeCategory),
+}
+
+impl Copy for FeHoleExpect {}
+
+/// Evaluated value category carried by a hole inside an authored Fe `quote { ... }`.
+pub enum FeHoleValueKind {
+    Ident,
+    Field,
+    Type,
+    Code(CodeCategory),
+    Bool,
+    Int,
+    Str,
+    Other,
+}
+
+impl Copy for FeHoleValueKind {}
+
+/// Distinguishes verbatim authored source bytes from decoded string literal bytes.
+pub enum TemplateTextMode {
+    AuthoredSourceBytes,
+    DecodedLiteralBytes,
+}
+
+impl Copy for TemplateTextMode {}
+
+impl TemplateTextMode {
+    pub const fn tag(self) -> usize {
+        match self {
+            TemplateTextMode::AuthoredSourceBytes => 0,
+            TemplateTextMode::DecodedLiteralBytes => 1,
+        }
+    }
+}
+
+impl Eq for TemplateTextMode {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Result of attempting to open a read-only template view on a `Code<K>` fragment.
+/// Compile-time-only (rejected in runtime fields, ABI, and codegen).
+pub enum TemplateInspect {
+    Authored(TemplateView),
+    NoAuthoredTemplate(CodeFragmentKind),
+}
+
+impl Copy for TemplateInspect {}
+
+/// Read-only view over a direct authored `Code<K>` template.
+/// Compile-time-only (rejected in runtime fields, ABI, and codegen).
+pub struct TemplateView {
+    unsafe seal: Private,
+}
+
+impl Copy for TemplateView {}
+
+impl TemplateView {
+    pub fn code_category(self) -> CodeCategory {
+        __meta_template_code_category(self)
+    }
+
+    pub fn site(self) -> DiagSite {
+        DiagSite::Site(__meta_template_site(self))
+    }
+
+    pub fn chunk_count(self) -> usize {
+        __meta_template_chunk_count(self)
+    }
+
+    pub fn chunk_len(self, _ idx: usize) -> usize {
+        __meta_template_chunk_len(self, idx)
+    }
+
+    pub fn chunk_byte_at(self, _ chunk_idx: usize, _ byte_idx: usize) -> u8 {
+        __meta_template_chunk_byte_at(self, chunk_idx, byte_idx)
+    }
+
+    pub fn hole_count(self) -> usize {
+        __meta_template_hole_count(self)
+    }
+
+    pub fn hole(self, _ idx: usize) -> TemplateHole {
+        __meta_template_hole(self, idx)
+    }
+}
+
+/// Read-only handle to one ordered splice hole in a `TemplateView`.
+/// Compile-time-only (rejected in runtime fields, ABI, and codegen).
+pub struct TemplateHole {
+    unsafe seal: Private,
+}
+
+impl Copy for TemplateHole {}
+
+impl TemplateHole {
+    pub fn ordinal(self) -> usize {
+        __meta_template_hole_ordinal(self)
+    }
+
+    pub fn is_spread(self) -> bool {
+        __meta_template_hole_is_spread(self)
+    }
+
+    pub fn expected(self) -> FeHoleExpect {
+        __meta_template_hole_expected(self)
+    }
+
+    pub fn value_kind(self) -> FeHoleValueKind {
+        __meta_template_hole_value_kind(self)
+    }
+
+    pub fn site(self) -> DiagSite {
+        DiagSite::Site(__meta_template_hole_site(self))
+    }
+
+    pub fn as_ident(self) -> Ident {
+        __meta_template_hole_as_ident(self)
+    }
+
+    pub fn try_ident(self) -> Option<Ident> {
+        match self.value_kind() {
+            FeHoleValueKind::Ident => Option::Some(self.as_ident()),
+            _ => Option::None,
+        }
+    }
+
+    /// Projects a `Field` hole from an authored quote after verifying caller visibility.
+    pub fn as_field(self) -> Field {
+        __meta_template_hole_as_field(self)
+    }
+
+    pub fn try_field(self) -> Option<Field> {
+        match self.value_kind() {
+            FeHoleValueKind::Field => Option::Some(self.as_field()),
+            _ => Option::None,
+        }
+    }
+
+    /// Projects a `Type` hole from an authored quote after verifying caller visibility.
+    pub fn as_type(self) -> Type {
+        __meta_template_hole_as_type(self)
+    }
+
+    pub fn try_type(self) -> Option<Type> {
+        match self.value_kind() {
+            FeHoleValueKind::Type => Option::Some(self.as_type()),
+            _ => Option::None,
+        }
+    }
+
+    pub fn as_code<K>(self) -> Code<K> {
+        __meta_template_hole_as_code<K>(self)
+    }
+
+    pub fn try_code<K>(self) -> Option<Code<K>> {
+        if __meta_template_hole_matches_code<K>(self) {
+            Option::Some(self.as_code<K>())
+        } else {
+            Option::None
+        }
+    }
+
+    pub fn as_bool(self) -> bool {
+        __meta_template_hole_as_bool(self)
+    }
+
+    pub fn try_bool(self) -> Option<bool> {
+        match self.value_kind() {
+            FeHoleValueKind::Bool => Option::Some(self.as_bool()),
+            _ => Option::None,
+        }
+    }
+
+    pub fn as_usize(self) -> usize {
+        __meta_template_hole_as_usize(self)
+    }
+
+    /// Returns the integer hole as the target's `usize`, or `None` if it is not
+    /// an integer or does not fit losslessly in the target `usize` range.
+    pub fn try_usize(self) -> Option<usize> {
+        if __meta_template_hole_fits_usize(self) {
+            Option::Some(self.as_usize())
+        } else {
+            Option::None
+        }
+    }
+
+    pub fn str_len(self) -> usize {
+        __meta_template_hole_str_len(self)
+    }
+
+    pub fn str_byte_at(self, _ idx: usize) -> u8 {
+        __meta_template_hole_str_byte_at(self, idx)
+    }
+}
+
+/// Target-neutral text template interleaving decoded literal byte chunks with
+/// caller-typed holes `H`.
+///
+/// Unlike `TemplateView` (which projects untyped authored `Code<K>` holes and
+/// enforces caller visibility on `as_field`/`as_type`), `Template<H>` is a typed
+/// generic container: placing a `Field` or `Type` inside `Template<H>` delegates
+/// that typed value explicitly just like returning `H` from a function.
+/// Compile-time-only (rejected in runtime fields, ABI, and codegen).
+pub struct Template<H> {
+    unsafe seal: Private,
+}
+
+impl<H: Copy> Copy for Template<H> {}
+
+impl<H: Copy> Template<H> {
+    pub fn chunk_count(self) -> usize {
+        __meta_template_data_chunk_count<H>(self)
+    }
+
+    pub fn chunk_len(self, _ idx: usize) -> usize {
+        __meta_template_data_chunk_len<H>(self, idx)
+    }
+
+    pub fn chunk_byte_at(self, _ chunk_idx: usize, _ byte_idx: usize) -> u8 {
+        __meta_template_data_chunk_byte_at<H>(self, chunk_idx, byte_idx)
+    }
+
+    pub fn hole_count(self) -> usize {
+        __meta_template_data_hole_count<H>(self)
+    }
+
+    pub fn hole_at(self, _ idx: usize) -> H {
+        __meta_template_data_hole_at<H>(self, idx)
+    }
+
+    pub fn hole_site(self, _ idx: usize) -> DiagSite {
+        DiagSite::Site(__meta_template_data_hole_site<H>(self, idx))
+    }
+}
+
+impl<K> Code<K> {
+    pub fn fragment_kind(self) -> CodeFragmentKind {
+        __meta_code_fragment_kind<K>(self)
+    }
+
+    pub fn template(self) -> TemplateInspect {
+        __meta_template_of<K>(self)
+    }
+}
+
+/// Returns the top-level fragment kind of `code`.
+pub fn code_fragment_kind<K>(_ code: Code<K>) -> CodeFragmentKind {
+    __meta_code_fragment_kind<K>(code)
+}
+
+/// Returns a read-only template view for a direct authored `Code<K>` quote,
+/// or `NoAuthoredTemplate(kind)` for non-quote fragments.
+pub fn template_of<K>(_ code: Code<K>) -> TemplateInspect {
+    __meta_template_of<K>(code)
+}
+
+/// The empty target-neutral template containing a single empty byte chunk.
+pub fn template_empty<H>() -> Template<H> {
+    __meta_template_empty<H>()
+}
+
+/// A template containing one verbatim byte chunk and zero holes.
+pub fn template_text<H, const N: usize>(_ bytes: [u8; N]) -> Template<H> {
+    __meta_template_text<H, N>(bytes)
+}
+
+/// A template containing the half-open slice `bytes[start..end]` and zero holes.
+pub fn template_text_range<H, const N: usize>(
+    _ bytes: [u8; N],
+    _ start: usize,
+    _ end: usize,
+) -> Template<H> {
+    __meta_template_text_range<H, N>(bytes, start, end)
+}
+
+/// A template containing the verbatim bytes of an already-opened `Asset`.
+pub fn template_asset<H>(_ asset: Asset) -> Template<H> {
+    __meta_template_asset<H>(asset)
+}
+
+/// A template containing one typed hole flanked by empty byte chunks.
+pub fn template_hole<H>(_ hole: H) -> Template<H> {
+    __meta_template_hole_new<H>(hole)
+}
+
+/// Concatenates two templates, merging the boundary byte chunks.
+pub fn template_append<H>(_ a: Template<H>, _ b: Template<H>) -> Template<H> {
+    __meta_template_append<H>(a, b)
+}
+
+/// Shared read-only traversal interface over authored Fe templates and
+/// target-neutral `Template<H>` values.
+pub trait TemplateSource {
+    type Hole
+    fn text_mode(self) -> TemplateTextMode
+    fn chunk_count(self) -> usize
+    fn chunk_len(self, _ idx: usize) -> usize
+    fn chunk_byte_at(self, _ chunk_idx: usize, _ byte_idx: usize) -> u8
+    fn hole_count(self) -> usize
+    fn hole_at(self, _ idx: usize) -> Self::Hole
+    fn hole_site(self, _ idx: usize) -> DiagSite
+}
+
+impl TemplateSource for TemplateView {
+    type Hole = TemplateHole
+
+    fn text_mode(self) -> TemplateTextMode {
+        TemplateTextMode::AuthoredSourceBytes
+    }
+
+    fn chunk_count(self) -> usize {
+        TemplateView::chunk_count(self)
+    }
+
+    fn chunk_len(self, _ idx: usize) -> usize {
+        TemplateView::chunk_len(self, idx)
+    }
+
+    fn chunk_byte_at(self, _ chunk_idx: usize, _ byte_idx: usize) -> u8 {
+        TemplateView::chunk_byte_at(self, chunk_idx, byte_idx)
+    }
+
+    fn hole_count(self) -> usize {
+        TemplateView::hole_count(self)
+    }
+
+    fn hole_at(self, _ idx: usize) -> TemplateHole {
+        TemplateView::hole(self, idx)
+    }
+
+    fn hole_site(self, _ idx: usize) -> DiagSite {
+        TemplateHole::site(TemplateView::hole(self, idx))
+    }
+}
+
+impl<H: Copy> TemplateSource for Template<H> {
+    type Hole = H
+
+    fn text_mode(self) -> TemplateTextMode {
+        TemplateTextMode::DecodedLiteralBytes
+    }
+
+    fn chunk_count(self) -> usize {
+        Template::chunk_count(self)
+    }
+
+    fn chunk_len(self, _ idx: usize) -> usize {
+        Template::chunk_len(self, idx)
+    }
+
+    fn chunk_byte_at(self, _ chunk_idx: usize, _ byte_idx: usize) -> u8 {
+        Template::chunk_byte_at(self, chunk_idx, byte_idx)
+    }
+
+    fn hole_count(self) -> usize {
+        Template::hole_count(self)
+    }
+
+    fn hole_at(self, _ idx: usize) -> H {
+        Template::hole_at(self, idx)
+    }
+
+    fn hole_site(self, _ idx: usize) -> DiagSite {
+        Template::hole_site(self, idx)
+    }
+}
+
+/// Visitor receiving interleaved verbatim text bytes and ordered typed holes.
+pub trait TemplateVisitor<H> {
+    uses E
+    fn on_text_byte(mut self, _ byte: u8) uses E
+    fn on_hole(mut self, _ ordinal: usize, _ hole: H, _ site: DiagSite) uses E
+}
+
+/// Walks any `TemplateSource` left-to-right: chunk 0, hole 0, chunk 1, ...,
+/// hole `n - 1`, chunk `n`.
+pub fn walk_template<T: TemplateSource, V: TemplateVisitor<T::Hole>>(
+    _ tmpl: T,
+    _ visitor: mut V,
+) uses V::E {
+    let holes = tmpl.hole_count()
+    var i: usize = 0
+    while i < holes {
+        let len = tmpl.chunk_len(i)
+        var j: usize = 0
+        while j < len {
+            visitor.on_text_byte(tmpl.chunk_byte_at(i, j))
+            j += 1
+        }
+        visitor.on_hole(i, tmpl.hole_at(i), tmpl.hole_site(i))
+        i += 1
+    }
+    let last_len = tmpl.chunk_len(holes)
+    var j: usize = 0
+    while j < last_len {
+        visitor.on_text_byte(tmpl.chunk_byte_at(holes, j))
+        j += 1
+    }
+}
+
+/// Folds a fixed-length array of checked fragments using `empty` and `append`.
+pub fn concat<K: Seed, const N: usize>(_ fragments: [Code<K>; N]) -> Code<K> {
+    var acc: Code<K> = empty<K>()
+    var i: usize = 0
+    while i < N {
+        acc = append<K>(acc, fragments[i])
+        i += 1
+    }
+    acc
+}
+
+/// Folds a fixed-length array of checked `Code<Item>` fragments in order.
+pub fn concat_items<const N: usize>(_ fragments: [Code<Item>; N]) -> Code<Item> {
+    concat<Item, N>(fragments)
+}
+
+/// Folds `count` fragments produced by `step(0..count)` using `empty` and `append`.
+pub fn fold_code<K: Seed, F: Fn(usize) -> Code<K>>(
+    _ count: usize,
+    _ step: F,
+) -> Code<K> uses F::E {
+    var acc: Code<K> = empty<K>()
+    var i: usize = 0
+    while i < count {
+        acc = append<K>(acc, step(i))
+        i += 1
+    }
+    acc
+}
 
 /// Abort compile-time evaluation with a located diagnostic at `at`.
 pub fn fail<const N: usize>(_ at: DiagSite, _ message: [u8; N]) -> ! {
@@ -400,4 +948,40 @@ extern {
     const fn __meta_open_variant_pat(_ v: Variant, _ mode: BindMode) -> Code<Pat>
     const fn __meta_pat_scope_field(_ pat: Code<Pat>, _ f: Field) -> Code<Expr>
     const fn __meta_close_pat_scope<K>(_ pat: Code<Pat>, _ result: Code<K>) -> Code<K>
+    const fn __meta_code_fragment_kind<K>(_ code: Code<K>) -> CodeFragmentKind
+    const fn __meta_template_of<K>(_ code: Code<K>) -> TemplateInspect
+    const fn __meta_template_code_category(_ view: TemplateView) -> CodeCategory
+    const fn __meta_template_site(_ view: TemplateView) -> SourceSite
+    const fn __meta_template_chunk_count(_ view: TemplateView) -> usize
+    const fn __meta_template_chunk_len(_ view: TemplateView, _ idx: usize) -> usize
+    const fn __meta_template_chunk_byte_at(_ view: TemplateView, _ chunk_idx: usize, _ byte_idx: usize) -> u8
+    const fn __meta_template_hole_count(_ view: TemplateView) -> usize
+    const fn __meta_template_hole(_ view: TemplateView, _ idx: usize) -> TemplateHole
+    const fn __meta_template_hole_ordinal(_ hole: TemplateHole) -> usize
+    const fn __meta_template_hole_is_spread(_ hole: TemplateHole) -> bool
+    const fn __meta_template_hole_expected(_ hole: TemplateHole) -> FeHoleExpect
+    const fn __meta_template_hole_value_kind(_ hole: TemplateHole) -> FeHoleValueKind
+    const fn __meta_template_hole_site(_ hole: TemplateHole) -> SourceSite
+    const fn __meta_template_hole_as_ident(_ hole: TemplateHole) -> Ident
+    const fn __meta_template_hole_as_field(_ hole: TemplateHole) -> Field
+    const fn __meta_template_hole_as_type(_ hole: TemplateHole) -> Type
+    const fn __meta_template_hole_matches_code<K>(_ hole: TemplateHole) -> bool
+    const fn __meta_template_hole_as_code<K>(_ hole: TemplateHole) -> Code<K>
+    const fn __meta_template_hole_as_bool(_ hole: TemplateHole) -> bool
+    const fn __meta_template_hole_fits_usize(_ hole: TemplateHole) -> bool
+    const fn __meta_template_hole_as_usize(_ hole: TemplateHole) -> usize
+    const fn __meta_template_hole_str_len(_ hole: TemplateHole) -> usize
+    const fn __meta_template_hole_str_byte_at(_ hole: TemplateHole, _ idx: usize) -> u8
+    const fn __meta_template_empty<H>() -> Template<H>
+    const fn __meta_template_text<H, const N: usize>(_ bytes: [u8; N]) -> Template<H>
+    const fn __meta_template_text_range<H, const N: usize>(_ bytes: [u8; N], _ start: usize, _ end: usize) -> Template<H>
+    const fn __meta_template_asset<H>(_ asset: Asset) -> Template<H>
+    const fn __meta_template_hole_new<H>(_ hole: H) -> Template<H>
+    const fn __meta_template_append<H>(_ a: Template<H>, _ b: Template<H>) -> Template<H>
+    const fn __meta_template_data_chunk_count<H>(_ tmpl: Template<H>) -> usize
+    const fn __meta_template_data_chunk_len<H>(_ tmpl: Template<H>, _ idx: usize) -> usize
+    const fn __meta_template_data_chunk_byte_at<H>(_ tmpl: Template<H>, _ chunk_idx: usize, _ byte_idx: usize) -> u8
+    const fn __meta_template_data_hole_count<H>(_ tmpl: Template<H>) -> usize
+    const fn __meta_template_data_hole_at<H>(_ tmpl: Template<H>, _ idx: usize) -> H
+    const fn __meta_template_data_hole_site<H>(_ tmpl: Template<H>, _ idx: usize) -> SourceSite
 }

@@ -1439,6 +1439,12 @@ pub fn walk_expr<'db, V>(
                 visit_node_in_body!(visitor, ctxt, hole, expr);
             }
         }
+
+        Expr::TemplateQuote { holes, .. } => {
+            for hole in holes {
+                visit_node_in_body!(visitor, ctxt, hole, expr);
+            }
+        }
     }
 }
 

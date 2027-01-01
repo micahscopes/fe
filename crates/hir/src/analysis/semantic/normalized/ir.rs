@@ -645,6 +645,11 @@ pub enum NExpr<'db> {
         expression: crate::hir_def::ExprId,
         holes: Box<[NOperand]>,
     },
+    TemplateQuote {
+        chunks: Box<[crate::hir_def::StringId<'db>]>,
+        hole_exprs: Box<[crate::hir_def::ExprId]>,
+        holes: Box<[NOperand]>,
+    },
 }
 
 impl<'db> NExpr<'db> {
@@ -668,7 +673,8 @@ impl<'db> NExpr<'db> {
             }
             Self::Call { args, .. }
             | Self::ConstructType { args, .. }
-            | Self::ItemQuote { holes: args, .. } => args.iter().copied().for_each(f),
+            | Self::ItemQuote { holes: args, .. }
+            | Self::TemplateQuote { holes: args, .. } => args.iter().copied().for_each(f),
             Self::Load { .. }
             | Self::Borrow { .. }
             | Self::MakeView { .. }
@@ -702,7 +708,8 @@ impl<'db> NExpr<'db> {
             | Self::CodeRegionOffset { .. }
             | Self::CodeRegionLen { .. }
             | Self::ConstructType { .. }
-            | Self::ItemQuote { .. } => {}
+            | Self::ItemQuote { .. }
+            | Self::TemplateQuote { .. } => {}
         }
     }
 

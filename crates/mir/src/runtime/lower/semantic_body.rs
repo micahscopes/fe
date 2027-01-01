@@ -282,7 +282,8 @@ impl<'db> RuntimeSemanticBody<'db> {
             | NExpr::CodeRegionOffset { .. }
             | NExpr::CodeRegionLen { .. }
             | NExpr::ConstructType { .. }
-            | NExpr::ItemQuote { .. } => {}
+            | NExpr::ItemQuote { .. }
+            | NExpr::TemplateQuote { .. } => {}
         }
     }
 

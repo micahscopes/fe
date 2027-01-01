@@ -51,6 +51,9 @@ pub(super) fn parse_expr_atom<S: TokenStream>(
         }
         Some(Dollar) => parser.parse_cp(QuoteHoleExprScope::default(), None),
         Some(SyntaxKind::Ident) => {
+            if allow_record_init && quote_template_opens_here(parser) {
+                return parser.parse_cp(QuoteTemplateExprScope::default(), None);
+            }
             let is_quote = allow_record_init && quote_opens_here(parser);
             if is_quote {
                 return parser.parse_cp(QuoteExprScope::default(), None);
@@ -674,6 +677,59 @@ impl QuoteListHead {
     }
 }
 
+define_scope! { QuoteTemplateExprScope, QuoteTemplateExpr, (RBrace) }
+impl super::Parse for QuoteTemplateExprScope {
+    type Error = Recovery<ErrProof>;
+
+    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        parser.bump_expected(SyntaxKind::Ident);
+        parser.bump_expected(SyntaxKind::Ident);
+        if parser.current_kind() != Some(SyntaxKind::LBrace) {
+            return parser.error_and_recover("`quote template` requires a body `{ ... }`");
+        }
+        parser.bump_expected(SyntaxKind::LBrace);
+        loop {
+            parser.set_newline_as_trivia(true);
+            match parser.current_kind() {
+                Some(SyntaxKind::RBrace) | None => break,
+                Some(SyntaxKind::String) => {
+                    parser.parse(LitExprScope::default()).unwrap_infallible();
+                }
+                Some(SyntaxKind::Dollar) => {
+                    parser.parse(QuoteHoleExprScope::new(false))?;
+                }
+                Some(_) => {
+                    parser.error_msg_on_current_token(
+                        "expected a string literal or `${...}` splice inside `quote template { ... }`",
+                    );
+                    parser.bump();
+                }
+            }
+        }
+        parser.bump_or_recover(SyntaxKind::RBrace, "expected `}` to close the template")
+    }
+}
+
+/// Whether the current token opens `quote template { ... }`.
+fn quote_template_opens_here<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+    parser
+        .current_token()
+        .is_some_and(|token| token.text() == "quote")
+        && parser.dry_run(|p| {
+            p.bump_expected(SyntaxKind::Ident);
+            let newline_as_trivia = p.set_newline_as_trivia(false);
+            let opens_body = p
+                .current_token()
+                .is_some_and(|t| t.syntax_kind() == SyntaxKind::Ident && t.text() == "template")
+                && {
+                    p.bump_expected(SyntaxKind::Ident);
+                    p.current_kind() == Some(SyntaxKind::LBrace)
+                };
+            p.set_newline_as_trivia(newline_as_trivia);
+            opens_body
+        })
+}
+
 /// Whether the current token is a `quote` that opens a quotation:
 /// - `quote { ... }` (reserved in expression position),
 /// - `quote <cat> { ... }` (category-headed quotation).
@@ -1202,6 +1258,7 @@ fn parse_hole_body<S: TokenStream>(
             matches!(
                 entry.kind,
                 SyntaxKind::QuoteExpr
+                    | SyntaxKind::QuoteTemplateExpr
                     | SyntaxKind::QuoteHole
                     | SyntaxKind::QuoteHoleExpr
                     | SyntaxKind::QuoteHoleType
@@ -1209,7 +1266,12 @@ fn parse_hole_body<S: TokenStream>(
                     | SyntaxKind::QuoteHoleArm
             )
         })
-        .is_none_or(|entry| entry.kind != SyntaxKind::QuoteExpr)
+        .is_none_or(|entry| {
+            !matches!(
+                entry.kind,
+                SyntaxKind::QuoteExpr | SyntaxKind::QuoteTemplateExpr
+            )
+        })
     {
         parser.error_msg_on_current_token("quotation holes are only allowed inside quote");
     }
@@ -1462,5 +1524,61 @@ mod quote_pattern_tests {
             errors.contains("nested quote expressions are not supported"),
             "{errors}"
         );
+    }
+
+    #[test]
+    fn quote_template_parsing_preserves_existing_forms_and_nesting() {
+        let valid = [
+            r#"const fn p() { let t = quote template { "-- α  (keep both spaces)\n" "def " ${name} } }"#,
+            "const fn p() { let t = quote template {} }",
+            "const fn p() { let quote = 1\n let template = 2\n let v = quote + template }",
+            "fn quote() {}\nfn template() {}\nconst fn p() { quote()\n template() }",
+            r#"const fn p() { let t = quote template { ${quote { 1 }} ${quote template { "x" }} } }"#,
+            "const fn p() { let q = quote { let x = 1\n x }\n let f = quote fields { a: u8 } }",
+            r#"const fn p() { let t = quote template { "literal ${not_a_hole}" } }"#,
+        ];
+        for src in valid {
+            let (_, errors) = crate::parse_source_file(src, RecoveryMode::default());
+            assert!(errors.is_empty(), "{src}: {errors:?}");
+        }
+
+        let (green, errors) = crate::parse_source_file(
+            r#"const fn p() { let t = quote template { "a" ${name} "b" } }"#,
+            RecoveryMode::default(),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let tmpl = SyntaxNode::new_root(green)
+            .descendants()
+            .find_map(ast::QuoteTemplateExpr::cast)
+            .expect("expected QuoteTemplateExpr");
+        let part_kinds: Vec<_> = tmpl.parts().map(|p| p.syntax().kind()).collect();
+        assert_eq!(
+            part_kinds,
+            vec![
+                SyntaxKind::LitExpr,
+                SyntaxKind::QuoteHoleExpr,
+                SyntaxKind::LitExpr,
+            ]
+        );
+
+        let invalid = [
+            (
+                r#"const fn p() { let t = quote template { ${..xs} } }"#,
+                "list splice",
+            ),
+            (
+                r#"const fn p() { let t = quote template { $x } }"#,
+                "`$` must be followed by `{`",
+            ),
+            (
+                r#"const fn p() { let t = quote template { foo "ok" } }"#,
+                "expected a string literal or `${...}` splice",
+            ),
+        ];
+        for (src, needle) in invalid {
+            let (_, errors) = crate::parse_source_file(src, RecoveryMode::default());
+            let text = format!("{errors:?}");
+            assert!(text.contains(needle), "{src}: {text}");
+        }
     }
 }

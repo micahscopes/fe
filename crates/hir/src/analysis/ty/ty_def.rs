@@ -1377,7 +1377,15 @@ impl<'db> TyId<'db> {
                 | ("asset", "Asset")
                 | (
                     "meta",
-                    "Ident" | "Code" | "ParamBinding" | "PatScope" | "DiagSite"
+                    "Ident"
+                        | "Code"
+                        | "ParamBinding"
+                        | "PatScope"
+                        | "DiagSite"
+                        | "SourceSite"
+                        | "TemplateView"
+                        | "TemplateHole"
+                        | "Template",
                 )
         )
     }

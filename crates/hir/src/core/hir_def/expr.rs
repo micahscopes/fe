@@ -74,6 +74,13 @@ pub enum Expr<'db> {
         candidates: Vec<crate::core::meta::CodeKind>,
         holes: Vec<(ExprId, crate::core::meta::QuoteHoleExpect)>,
     },
+
+    /// Target-neutral text template `quote template { "..." ${hole} ... }`.
+    /// Always satisfies `chunks.len() == holes.len() + 1`.
+    TemplateQuote {
+        chunks: Vec<crate::hir_def::StringId<'db>>,
+        holes: Vec<ExprId>,
+    },
 }
 
 /// Whether a block is a plain `{ .. }` or an `unsafe { .. }` block.

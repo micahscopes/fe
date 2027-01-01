@@ -72,6 +72,18 @@ pub(crate) const PARAM_BINDING_SPEC: RegisteredItemSpec = core_spec(&["meta"], "
 pub(crate) const PAT_SCOPE_SPEC: RegisteredItemSpec = core_spec(&["meta"], "PatScope");
 pub(crate) const BIND_MODE_SPEC: RegisteredItemSpec = core_spec(&["meta"], "BindMode");
 pub(crate) const DIAG_SITE_SPEC: RegisteredItemSpec = core_spec(&["meta"], "DiagSite");
+pub(crate) const SOURCE_SITE_SPEC: RegisteredItemSpec = core_spec(&["meta"], "SourceSite");
+pub(crate) const TEMPLATE_VIEW_SPEC: RegisteredItemSpec = core_spec(&["meta"], "TemplateView");
+pub(crate) const TEMPLATE_HOLE_SPEC: RegisteredItemSpec = core_spec(&["meta"], "TemplateHole");
+pub(crate) const TEMPLATE_SPEC: RegisteredItemSpec = core_spec(&["meta"], "Template");
+pub(crate) const CODE_CATEGORY_SPEC: RegisteredItemSpec = core_spec(&["meta"], "CodeCategory");
+pub(crate) const CODE_FRAGMENT_KIND_SPEC: RegisteredItemSpec =
+    core_spec(&["meta"], "CodeFragmentKind");
+pub(crate) const FE_HOLE_EXPECT_SPEC: RegisteredItemSpec = core_spec(&["meta"], "FeHoleExpect");
+pub(crate) const FE_HOLE_VALUE_KIND_SPEC: RegisteredItemSpec =
+    core_spec(&["meta"], "FeHoleValueKind");
+pub(crate) const TEMPLATE_INSPECT_SPEC: RegisteredItemSpec =
+    core_spec(&["meta"], "TemplateInspect");
 pub(crate) const SEED_TRAIT_SPEC: RegisteredItemSpec = core_spec(&["meta"], "Seed");
 pub(crate) const PARAM_RESULT_TRAIT_SPEC: RegisteredItemSpec = core_spec(&["meta"], "ParamResult");
 pub(crate) const PAT_RESULT_TRAIT_SPEC: RegisteredItemSpec = core_spec(&["meta"], "PatResult");
@@ -103,6 +115,10 @@ pub(crate) const REQUIRED_CORE_TYPE_SPECS: &[RegisteredItemSpec] = &[
     VARIANT_DESC_SPEC,
     IDENT_SPEC,
     CODE_SPEC,
+    SOURCE_SITE_SPEC,
+    TEMPLATE_VIEW_SPEC,
+    TEMPLATE_HOLE_SPEC,
+    TEMPLATE_SPEC,
     PARAM_BINDING_SPEC,
     PAT_SCOPE_SPEC,
     ASSET_SPEC,
@@ -324,6 +340,228 @@ pub(crate) const DIAG_SITE_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
             name: "Attr",
             payload: CoreVariantPayload::Item(ATTR_SPEC),
         },
+        CoreVariantSpec {
+            name: "Site",
+            payload: CoreVariantPayload::Item(SOURCE_SITE_SPEC),
+        },
+    ],
+};
+
+pub(crate) const CODE_CATEGORY_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: CODE_CATEGORY_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "Item",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Expr",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Pat",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Arm",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Where",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Init",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Ty",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "TyList",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Params",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Fields",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "PatFields",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Variants",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "MsgVariants",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "RecvArms",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Uses",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Stmts",
+            payload: CoreVariantPayload::Unit,
+        },
+    ],
+};
+
+pub(crate) const CODE_FRAGMENT_KIND_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: CODE_FRAGMENT_KIND_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "Empty",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Append",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "InitElem",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Quote",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "StringLiteral",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Construct",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "ConstructVariant",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "ScopedBinding",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "PatScope",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "PatScopeField",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "ClosedScope",
+            payload: CoreVariantPayload::Unit,
+        },
+    ],
+};
+
+pub(crate) const FE_HOLE_EXPECT_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: FE_HOLE_EXPECT_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "Ident",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Expr",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "StmtOrExpr",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Item",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Type",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "TypeHead",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Pat",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Arm",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "FieldAccess",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Spread",
+            payload: CoreVariantPayload::Item(CODE_CATEGORY_SPEC),
+        },
+    ],
+};
+
+pub(crate) const FE_HOLE_VALUE_KIND_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: FE_HOLE_VALUE_KIND_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "Ident",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Field",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Type",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Code",
+            payload: CoreVariantPayload::Item(CODE_CATEGORY_SPEC),
+        },
+        CoreVariantSpec {
+            name: "Bool",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Int",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Str",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Other",
+            payload: CoreVariantPayload::Unit,
+        },
+    ],
+};
+
+pub(crate) const TEMPLATE_INSPECT_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: TEMPLATE_INSPECT_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "Authored",
+            payload: CoreVariantPayload::Item(TEMPLATE_VIEW_SPEC),
+        },
+        CoreVariantSpec {
+            name: "NoAuthoredTemplate",
+            payload: CoreVariantPayload::Item(CODE_FRAGMENT_KIND_SPEC),
+        },
     ],
 };
 
@@ -332,6 +570,11 @@ pub(crate) const CORE_ENUM_SPECS: &[CoreEnumSpec] = &[
     ATTR_VALUE_KIND_ENUM_SPEC,
     BIND_MODE_ENUM_SPEC,
     DIAG_SITE_ENUM_SPEC,
+    CODE_CATEGORY_ENUM_SPEC,
+    CODE_FRAGMENT_KIND_ENUM_SPEC,
+    FE_HOLE_EXPECT_ENUM_SPEC,
+    FE_HOLE_VALUE_KIND_ENUM_SPEC,
+    TEMPLATE_INSPECT_ENUM_SPEC,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -458,6 +701,8 @@ enum ContractTy {
     Item(RegisteredItemSpec),
     Code(CodeKind),
     CodeParam(usize),
+    TypeParam(usize),
+    TemplateParam(usize),
     ByteArrayParam(usize),
 }
 
@@ -533,6 +778,14 @@ const CT_ATTR_VALUE_KIND: ContractTy = ContractTy::Item(ATTR_VALUE_KIND_SPEC);
 const CT_TYPE_DESC: ContractTy = ContractTy::Item(TYPE_DESC_SPEC);
 const CT_BIND_MODE: ContractTy = ContractTy::Item(BIND_MODE_SPEC);
 const CT_DIAG_SITE: ContractTy = ContractTy::Item(DIAG_SITE_SPEC);
+const CT_SOURCE_SITE: ContractTy = ContractTy::Item(SOURCE_SITE_SPEC);
+const CT_TEMPLATE_VIEW: ContractTy = ContractTy::Item(TEMPLATE_VIEW_SPEC);
+const CT_TEMPLATE_HOLE: ContractTy = ContractTy::Item(TEMPLATE_HOLE_SPEC);
+const CT_CODE_CATEGORY: ContractTy = ContractTy::Item(CODE_CATEGORY_SPEC);
+const CT_CODE_FRAGMENT_KIND: ContractTy = ContractTy::Item(CODE_FRAGMENT_KIND_SPEC);
+const CT_FE_HOLE_EXPECT: ContractTy = ContractTy::Item(FE_HOLE_EXPECT_SPEC);
+const CT_FE_HOLE_VALUE_KIND: ContractTy = ContractTy::Item(FE_HOLE_VALUE_KIND_SPEC);
+const CT_TEMPLATE_INSPECT: ContractTy = ContractTy::Item(TEMPLATE_INSPECT_SPEC);
 const CT_CODE_EXPR: ContractTy = ContractTy::Code(CodeKind::Expr);
 const CT_CODE_PAT: ContractTy = ContractTy::Code(CodeKind::Pat);
 const CT_CODE_INIT: ContractTy = ContractTy::Code(CodeKind::Init);
@@ -540,6 +793,8 @@ const CT_CODE_TY: ContractTy = ContractTy::Code(CodeKind::Ty);
 
 const GEN_CONST_USIZE: &[ContractGenericParam] = &[ContractGenericParam::ConstUsize];
 const GEN_TYPE: &[ContractGenericParam] = &[ContractGenericParam::Type];
+const GEN_TYPE_CONST_USIZE: &[ContractGenericParam] =
+    &[ContractGenericParam::Type, ContractGenericParam::ConstUsize];
 const GEN_SEED: &[ContractGenericParam] = &[ContractGenericParam::TypeBounded(SEED_TRAIT_SPEC)];
 
 const CORE_INTRINSIC_SPECS: &[CoreIntrinsicSpec] = &[
@@ -685,6 +940,222 @@ const CORE_INTRINSIC_SPECS: &[CoreIntrinsicSpec] = &[
         GEN_TYPE,
         &[CT_CODE_PAT, ContractTy::CodeParam(0)],
         ContractTy::CodeParam(0),
+    ),
+    meta_intrinsic(
+        "__meta_code_fragment_kind",
+        GEN_TYPE,
+        &[ContractTy::CodeParam(0)],
+        CT_CODE_FRAGMENT_KIND,
+    ),
+    meta_intrinsic(
+        "__meta_template_of",
+        GEN_TYPE,
+        &[ContractTy::CodeParam(0)],
+        CT_TEMPLATE_INSPECT,
+    ),
+    meta_intrinsic(
+        "__meta_template_code_category",
+        &[],
+        &[CT_TEMPLATE_VIEW],
+        CT_CODE_CATEGORY,
+    ),
+    meta_intrinsic(
+        "__meta_template_site",
+        &[],
+        &[CT_TEMPLATE_VIEW],
+        CT_SOURCE_SITE,
+    ),
+    meta_intrinsic(
+        "__meta_template_chunk_count",
+        &[],
+        &[CT_TEMPLATE_VIEW],
+        CT_USIZE,
+    ),
+    meta_intrinsic(
+        "__meta_template_chunk_len",
+        &[],
+        &[CT_TEMPLATE_VIEW, CT_USIZE],
+        CT_USIZE,
+    ),
+    meta_intrinsic(
+        "__meta_template_chunk_byte_at",
+        &[],
+        &[CT_TEMPLATE_VIEW, CT_USIZE, CT_USIZE],
+        CT_U8,
+    ),
+    meta_intrinsic(
+        "__meta_template_hole_count",
+        &[],
+        &[CT_TEMPLATE_VIEW],
+        CT_USIZE,
+    ),
+    meta_intrinsic(
+        "__meta_template_hole",
+        &[],
+        &[CT_TEMPLATE_VIEW, CT_USIZE],
+        CT_TEMPLATE_HOLE,
+    ),
+    meta_intrinsic(
+        "__meta_template_hole_ordinal",
+        &[],
+        &[CT_TEMPLATE_HOLE],
+        CT_USIZE,
+    ),
+    meta_intrinsic(
+        "__meta_template_hole_is_spread",
+        &[],
+        &[CT_TEMPLATE_HOLE],
+        CT_BOOL,
+    ),
+    meta_intrinsic(
+        "__meta_template_hole_expected",
+        &[],
+        &[CT_TEMPLATE_HOLE],
+        CT_FE_HOLE_EXPECT,
+    ),
+    meta_intrinsic(
+        "__meta_template_hole_value_kind",
+        &[],
+        &[CT_TEMPLATE_HOLE],
+        CT_FE_HOLE_VALUE_KIND,
+    ),
+    meta_intrinsic(
+        "__meta_template_hole_site",
+        &[],
+        &[CT_TEMPLATE_HOLE],
+        CT_SOURCE_SITE,
+    ),
+    meta_intrinsic(
+        "__meta_template_hole_as_ident",
+        &[],
+        &[CT_TEMPLATE_HOLE],
+        CT_IDENT,
+    ),
+    meta_intrinsic(
+        "__meta_template_hole_as_field",
+        &[],
+        &[CT_TEMPLATE_HOLE],
+        CT_FIELD,
+    ),
+    meta_intrinsic(
+        "__meta_template_hole_as_type",
+        &[],
+        &[CT_TEMPLATE_HOLE],
+        CT_TYPE,
+    ),
+    meta_intrinsic(
+        "__meta_template_hole_matches_code",
+        GEN_TYPE,
+        &[CT_TEMPLATE_HOLE],
+        CT_BOOL,
+    ),
+    meta_intrinsic(
+        "__meta_template_hole_as_code",
+        GEN_TYPE,
+        &[CT_TEMPLATE_HOLE],
+        ContractTy::CodeParam(0),
+    ),
+    meta_intrinsic(
+        "__meta_template_hole_as_bool",
+        &[],
+        &[CT_TEMPLATE_HOLE],
+        CT_BOOL,
+    ),
+    meta_intrinsic(
+        "__meta_template_hole_fits_usize",
+        &[],
+        &[CT_TEMPLATE_HOLE],
+        CT_BOOL,
+    ),
+    meta_intrinsic(
+        "__meta_template_hole_as_usize",
+        &[],
+        &[CT_TEMPLATE_HOLE],
+        CT_USIZE,
+    ),
+    meta_intrinsic(
+        "__meta_template_hole_str_len",
+        &[],
+        &[CT_TEMPLATE_HOLE],
+        CT_USIZE,
+    ),
+    meta_intrinsic(
+        "__meta_template_hole_str_byte_at",
+        &[],
+        &[CT_TEMPLATE_HOLE, CT_USIZE],
+        CT_U8,
+    ),
+    meta_intrinsic(
+        "__meta_template_empty",
+        GEN_TYPE,
+        &[],
+        ContractTy::TemplateParam(0),
+    ),
+    meta_intrinsic(
+        "__meta_template_text",
+        GEN_TYPE_CONST_USIZE,
+        &[ContractTy::ByteArrayParam(1)],
+        ContractTy::TemplateParam(0),
+    ),
+    meta_intrinsic(
+        "__meta_template_text_range",
+        GEN_TYPE_CONST_USIZE,
+        &[ContractTy::ByteArrayParam(1), CT_USIZE, CT_USIZE],
+        ContractTy::TemplateParam(0),
+    ),
+    meta_intrinsic(
+        "__meta_template_asset",
+        GEN_TYPE,
+        &[CT_ASSET],
+        ContractTy::TemplateParam(0),
+    ),
+    meta_intrinsic(
+        "__meta_template_hole_new",
+        GEN_TYPE,
+        &[ContractTy::TypeParam(0)],
+        ContractTy::TemplateParam(0),
+    ),
+    meta_intrinsic(
+        "__meta_template_append",
+        GEN_TYPE,
+        &[ContractTy::TemplateParam(0), ContractTy::TemplateParam(0)],
+        ContractTy::TemplateParam(0),
+    ),
+    meta_intrinsic(
+        "__meta_template_data_chunk_count",
+        GEN_TYPE,
+        &[ContractTy::TemplateParam(0)],
+        CT_USIZE,
+    ),
+    meta_intrinsic(
+        "__meta_template_data_chunk_len",
+        GEN_TYPE,
+        &[ContractTy::TemplateParam(0), CT_USIZE],
+        CT_USIZE,
+    ),
+    meta_intrinsic(
+        "__meta_template_data_chunk_byte_at",
+        GEN_TYPE,
+        &[ContractTy::TemplateParam(0), CT_USIZE, CT_USIZE],
+        CT_U8,
+    ),
+    meta_intrinsic(
+        "__meta_template_data_hole_count",
+        GEN_TYPE,
+        &[ContractTy::TemplateParam(0)],
+        CT_USIZE,
+    ),
+    meta_intrinsic(
+        "__meta_template_data_hole_at",
+        GEN_TYPE,
+        &[ContractTy::TemplateParam(0), CT_USIZE],
+        ContractTy::TypeParam(0),
+    ),
+    meta_intrinsic(
+        "__meta_template_data_hole_site",
+        GEN_TYPE,
+        &[ContractTy::TemplateParam(0), CT_USIZE],
+        CT_SOURCE_SITE,
     ),
     asset_intrinsic(
         "__asset_open",
@@ -1533,6 +2004,17 @@ fn validate_contract_ty<'db>(
                 .get(idx)
                 .ok_or_else(|| mismatch("missing expected generic parameter"))?;
             TyId::app(db, code_base, param)
+        }
+        ContractTy::TypeParam(idx) => *generics
+            .get(idx)
+            .ok_or_else(|| mismatch("missing expected generic parameter"))?,
+        ContractTy::TemplateParam(idx) => {
+            let tmpl_base = resolve_registered_item_ty(db, root_scope, TEMPLATE_SPEC)
+                .ok_or_else(|| mismatch("missing type `core::meta::Template`"))?;
+            let param = *generics
+                .get(idx)
+                .ok_or_else(|| mismatch("missing expected generic parameter"))?;
+            TyId::app(db, tmpl_base, param)
         }
         ContractTy::ByteArrayParam(idx) => {
             let param = *generics

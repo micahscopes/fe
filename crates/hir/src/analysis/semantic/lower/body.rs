@@ -1761,6 +1761,26 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                     },
                 )
             }
+            Expr::TemplateQuote { chunks, holes } => {
+                let lowered_holes = holes
+                    .iter()
+                    .map(|&hole| {
+                        let val = self.lower_expr(hole);
+                        SOperand::expr(val, hole)
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                let ty = self.expr_ty(expr);
+                self.emit_expr_with_origin(
+                    origin,
+                    ty,
+                    SExpr::TemplateQuote {
+                        chunks: chunks.clone().into_boxed_slice(),
+                        hole_exprs: holes.clone().into_boxed_slice(),
+                        holes: lowered_holes,
+                    },
+                )
+            }
         }
     }
 

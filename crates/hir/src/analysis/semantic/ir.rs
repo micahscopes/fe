@@ -679,6 +679,12 @@ pub enum SExpr<'db> {
         expression: crate::hir_def::ExprId,
         holes: Box<[SOperand]>,
     },
+    /// Target-neutral text template `quote template { "..." ${hole} ... }`.
+    TemplateQuote {
+        chunks: Box<[crate::hir_def::StringId<'db>]>,
+        hole_exprs: Box<[crate::hir_def::ExprId]>,
+        holes: Box<[SOperand]>,
+    },
 }
 
 /// Compile-time type construction operation evaluated under `EvalProfile::PureType`.
@@ -726,7 +732,8 @@ impl SExpr<'_> {
             Self::AggregateMake { fields, .. }
             | Self::EnumMake { fields, .. }
             | Self::ConstructType { args: fields, .. }
-            | Self::ItemQuote { holes: fields, .. } => {
+            | Self::ItemQuote { holes: fields, .. }
+            | Self::TemplateQuote { holes: fields, .. } => {
                 locals.extend(fields.iter().map(|field| field.value));
             }
             Self::Call {
