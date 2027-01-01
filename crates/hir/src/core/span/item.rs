@@ -33,6 +33,22 @@ impl<'db> LazyTopModSpan<'db> {
     pub fn new(t: TopLevelMod<'db>) -> Self {
         Self(SpanTransitionChain::new(t))
     }
+
+    pub fn attributes(mut self) -> LazyAttrListSpan<'db> {
+        fn f(origin: ResolvedOrigin, _: LazyArg) -> ResolvedOrigin {
+            origin.map(|node| {
+                ast::Root::cast(node)
+                    .and_then(|root| root.items())
+                    .and_then(|items| items.inner_attr_list())
+                    .map(|attrs| attrs.syntax().clone().into())
+            })
+        }
+        self.0.push(LazyTransitionFn {
+            f,
+            arg: LazyArg::None,
+        });
+        LazyAttrListSpan(self.0)
+    }
 }
 
 define_lazy_span_node!(LazyItemSpan);

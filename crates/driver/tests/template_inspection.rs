@@ -1321,29 +1321,48 @@ pub const OUT: usize = spin()
         "expected step limit diagnostic for repeated large aggregate extraction:\n{big_hole_text}"
     );
 
-    // P2 #5: explicit Template<Field> delegation delegates even a private field
-    // (matching returning Field directly), distinct from TemplateView visibility guards.
+    // P2 #5: explicit Template<Field> delegation carries the opaque Field handle
+    // across ingots without triggering TemplateView's extraction guard (so the
+    // owning ingot can inspect it), while direct inspection by an unauthorized
+    // caller still fails closed on live caller visibility.
     let tmp_deleg = tempdir().unwrap();
     let def_deleg = r#"
 use core::meta::{Template, template_hole}
-use core::reflect::{Field, Reflect, field}
+use core::reflect::{Field, Reflect, field, field_index}
 pub struct Boxed {
     value: u32,
 }
 pub fn wrap_field() -> Template<Field> uses (Reflect) {
     template_hole<Field>(field(Boxed, 0))
 }
+pub fn owner_field_index(_ f: Field) -> usize uses (Reflect) {
+    field_index(f)
+}
 "#;
-    let consumer_deleg = r#"
-use core::reflect::{Reflect, field_index}
-use def_pkg::wrap_field
-pub const IDX: usize uses (Reflect) = field_index(wrap_field().hole_at(0))
+    let consumer_deleg_ok = r#"
+use core::reflect::Reflect
+use def_pkg::{owner_field_index, wrap_field}
+pub const IDX: usize uses (Reflect) = owner_field_index(wrap_field().hole_at(0))
 static_assert(IDX == 0)
 "#;
-    let (db_deleg, url_deleg) = setup_two_ingot(tmp_deleg.path(), def_deleg, consumer_deleg);
+    let (db_deleg, url_deleg) = setup_two_ingot(tmp_deleg.path(), def_deleg, consumer_deleg_ok);
     let (_, deleg_text) = check_ingot_diags(&db_deleg, &url_deleg);
     assert!(
         deleg_text.is_empty(),
-        "explicit Template<Field> delegation failed:\n{deleg_text}"
+        "explicit Template<Field> opaque handle round-trip failed:\n{deleg_text}"
+    );
+
+    let tmp_deleg_deny = tempdir().unwrap();
+    let consumer_deleg_deny = r#"
+use core::reflect::{Reflect, field_index}
+use def_pkg::wrap_field
+pub const IDX: usize uses (Reflect) = field_index(wrap_field().hole_at(0))
+"#;
+    let (db_deny, url_deny) =
+        setup_two_ingot(tmp_deleg_deny.path(), def_deleg, consumer_deleg_deny);
+    let (_, deny_text) = check_ingot_diags(&db_deny, &url_deny);
+    assert!(
+        deny_text.contains("cannot inspect inaccessible field"),
+        "expected inaccessible field denial for unauthorized Template<Field> inspection:\n{deny_text}"
     );
 }

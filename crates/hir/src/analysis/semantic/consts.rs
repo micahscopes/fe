@@ -122,6 +122,7 @@ impl<'db> SemConstId<'db> {
 pub struct SemTypeValue<'db> {
     pub represented: TyId<'db>,
     opaque: bool,
+    formal_decl: bool,
 }
 
 impl<'db> SemTypeValue<'db> {
@@ -129,6 +130,18 @@ impl<'db> SemTypeValue<'db> {
         Self {
             represented,
             opaque: false,
+            formal_decl: false,
+        }
+    }
+
+    pub(crate) fn precise_decl_formal(db: &'db dyn HirAnalysisDb, represented: TyId<'db>) -> Self {
+        let formal_decl = represented.has_param(db)
+            && !crate::analysis::ty::const_ty::reflection_ground(db, represented)
+            && crate::analysis::ty::const_ty::reflection_decl_formal_ground(db, represented);
+        Self {
+            represented,
+            opaque: false,
+            formal_decl,
         }
     }
 
@@ -136,7 +149,38 @@ impl<'db> SemTypeValue<'db> {
         Self {
             represented,
             opaque: !represented.is_star_kind(db),
+            formal_decl: false,
         }
+    }
+
+    pub(crate) fn reflected_decl_formal(
+        db: &'db dyn HirAnalysisDb,
+        represented: TyId<'db>,
+    ) -> Self {
+        let formal_decl = represented.has_param(db)
+            && !crate::analysis::ty::const_ty::reflection_ground(db, represented)
+            && crate::analysis::ty::const_ty::reflection_decl_formal_ground(db, represented);
+        Self {
+            represented,
+            opaque: !represented.is_star_kind(db),
+            formal_decl,
+        }
+    }
+
+    pub(crate) fn reflected_inheriting_formal(
+        db: &'db dyn HirAnalysisDb,
+        represented: TyId<'db>,
+        inherit_formal: bool,
+    ) -> Self {
+        if inherit_formal {
+            Self::reflected_decl_formal(db, represented)
+        } else {
+            Self::reflected(db, represented)
+        }
+    }
+
+    pub(crate) fn is_decl_formal(self) -> bool {
+        self.formal_decl
     }
 
     fn visible_kind(self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {

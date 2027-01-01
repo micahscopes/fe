@@ -1373,8 +1373,17 @@ impl<'db> TyId<'db> {
         let top_mod = adt_ref.scope().top_mod(db).name(db).data(db).as_str();
         matches!(
             (top_mod, name.data(db).as_str()),
-            ("reflect", "Field" | "Variant" | "Attr")
-                | ("asset", "Asset")
+            (
+                "reflect",
+                "Field"
+                    | "Variant"
+                    | "Attr"
+                    | "Decl"
+                    | "ModuleView"
+                    | "KindView"
+                    | "ConstArg"
+                    | "AttrVal"
+            ) | ("asset", "Asset")
                 | (
                     "meta",
                     "Ident"
@@ -2930,7 +2939,7 @@ impl<'db> ConstDomain<'db> {
         }
     }
 
-    fn known(self) -> Option<TyId<'db>> {
+    pub(crate) fn known(self) -> Option<TyId<'db>> {
         if let Self::Known(ty) = self {
             Some(ty)
         } else {

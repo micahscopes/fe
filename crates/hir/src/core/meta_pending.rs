@@ -43,6 +43,9 @@ pub(crate) struct CheckCx<'db> {
     displace_visited: FxHashMap<DisplaceKey<'db>, usize>,
     frame_depth: usize,
     resolving_hit_depth: Option<usize>,
+    steps: usize,
+    step_budget: Option<usize>,
+    budget_exhausted: bool,
 }
 
 fn mod_display_name(db: &dyn HirAnalysisDb, m: Mod<'_>) -> String {
@@ -153,6 +156,38 @@ pub(crate) fn use_diag_is_pending<'db>(
     pending
 }
 
+/// Checks whether any of `uses` crosses or depends on a pending generated
+/// module in either the type or value domain using one shared memoized context
+/// and bounded step budget. Returns `(has_pending, steps_used, budget_exhausted)`.
+pub(crate) fn any_use_pending_budgeted<'db>(
+    db: &'db dyn HirAnalysisDb,
+    uses: &[Use<'db>],
+    max_steps: usize,
+) -> (bool, usize, bool) {
+    let mut cx = CheckCx {
+        step_budget: Some(max_steps),
+        ..Default::default()
+    };
+    let mut found = false;
+    for &use_item in uses {
+        if use_crosses_pending_mod(db, use_item, None, NameDomain::TYPE, &mut cx).is_some() {
+            found = true;
+            break;
+        }
+        if cx.budget_exhausted {
+            break;
+        }
+        if use_crosses_pending_mod(db, use_item, None, NameDomain::VALUE, &mut cx).is_some() {
+            found = true;
+            break;
+        }
+        if cx.budget_exhausted {
+            break;
+        }
+    }
+    (found, cx.steps, cx.budget_exhausted)
+}
+
 /// Returns the pending module that `use_item` crosses into, following
 /// intermediate module re-exports (`pub use ...`).
 fn use_crosses_pending_mod<'db>(
@@ -162,6 +197,9 @@ fn use_crosses_pending_mod<'db>(
     domain: NameDomain,
     cx: &mut CheckCx<'db>,
 ) -> Option<Mod<'db>> {
+    if !cx.charge_step() {
+        return None;
+    }
     if let Some(&cached) = cx.use_memo.get(&(use_item, domain, wanted)) {
         return cached;
     }
@@ -175,7 +213,7 @@ fn use_crosses_pending_mod<'db>(
     cx.resolving.remove(&use_item);
     // A settled prefix can shadow a pending glob inspected on the way.
     // Its negative answer says nothing about those nested imports.
-    if (is_top && only_self_resolving) || result.is_some() {
+    if !cx.budget_exhausted && ((is_top && only_self_resolving) || result.is_some()) {
         cx.use_memo.insert((use_item, domain, wanted), result);
     }
     if is_top {
@@ -204,6 +242,9 @@ fn use_path_pending_upto<'db>(
         .unwrap_or_else(|| use_item.scope());
     let mut cur_scope = scope;
     for (idx, seg) in segs.iter().enumerate().take(limit + 1) {
+        if !cx.charge_step() {
+            return None;
+        }
         let is_last = idx + 1 == segs.len();
         let seg_domain = if is_last { domain } else { NameDomain::TYPE };
         match seg {
@@ -218,6 +259,9 @@ fn use_path_pending_upto<'db>(
                     walk_open_visible(db, query, seg_domain, (idx > 0).then_some(scope), cx)
                 {
                     return Some(m);
+                }
+                if cx.budget_exhausted {
+                    return None;
                 }
                 if idx == limit {
                     return None;
@@ -254,24 +298,67 @@ fn mod_scope_reexport_pending<'db>(
     cx: &mut CheckCx<'db>,
 ) -> Option<Mod<'db>> {
     // All named re-exports share the same visibility and precedence map.
-    let visible = std::cell::LazyCell::new(|| glob_resolutions(db, mod_scope, glob_from));
+    // Charge the scope's edges and import resolution vectors before calling `glob_resolutions`.
+    if !cx.charge_steps(mod_scope.edges(db).len()) {
+        return None;
+    }
+    if cx.step_budget.is_some() {
+        let imports = &resolve_imports_raw(db, mod_scope.ingot_view(db)).1;
+        if let Some(named_set) = imports.named_resolved.get(&mod_scope)
+            && !cx.charge_steps(named_set.len())
+        {
+            return None;
+        }
+        if let Some(glob_set) = imports.glob_resolved.get(&mod_scope) {
+            for (_, gmap) in glob_set.iter() {
+                if !cx.charge_step() {
+                    return None;
+                }
+                for list in gmap.values() {
+                    if !cx.charge_steps(list.len().max(1)) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    let strongest_by_name = std::cell::LazyCell::new(|| {
+        let mut strongest: FxHashMap<IdentId<'db>, NameDerivation<'db>> = FxHashMap::default();
+        for (name, res_list) in glob_resolutions(db, mod_scope, glob_from) {
+            let mut best: Option<NameDerivation<'db>> = None;
+            for r in res_list {
+                if !r.domain.intersects(domain) {
+                    continue;
+                }
+                if best
+                    .as_ref()
+                    .is_none_or(|cur| r.derivation.cmp_precedence(cur).is_gt())
+                {
+                    best = Some(r.derivation);
+                }
+            }
+            if let Some(best) = best {
+                strongest.insert(name, best);
+            }
+        }
+        strongest
+    });
     cx.pending_import(db, mod_scope, wanted, domain, Some(glob_from), |source| {
         let name = wanted.or_else(|| match source {
             NameDerivation::NamedImported(u) => u.imported_name(db),
             _ => None,
         });
         let Some(name) = name else { return false };
-        visible
+        strongest_by_name
             .get(&name)
-            .into_iter()
-            .flatten()
-            .any(|r| r.domain.intersects(domain) && r.derivation.cmp_precedence(source).is_gt())
+            .is_some_and(|best| best.cmp_precedence(source).is_gt())
     })
 }
 
 fn resolve_use_prefix_scope<'db>(
     db: &'db dyn HirAnalysisDb,
     use_item: Use<'db>,
+    cx: &mut CheckCx<'db>,
 ) -> Option<(ScopeId<'db>, ScopeId<'db>)> {
     let path = use_item.path(db).to_opt()?;
     let segs = path.data(db);
@@ -282,6 +369,9 @@ fn resolve_use_prefix_scope<'db>(
         .unwrap_or_else(|| use_item.scope());
     let mut cur_scope = scope;
     for (idx, seg) in prefixes.iter().enumerate() {
+        if !cx.charge_step() {
+            return None;
+        }
         let Partial::Present(UsePathSegment::Ident(ident)) = seg else {
             return None;
         };
@@ -310,6 +400,9 @@ fn named_route_displaceable<'db>(
     cx: &mut CheckCx<'db>,
     min_dep_depth: &mut usize,
 ) -> Option<Mod<'db>> {
+    if !cx.charge_step() {
+        return None;
+    }
     let path = u.path(db).to_opt()?;
     let segs = path.data(db);
     let len = segs.len();
@@ -324,8 +417,11 @@ fn named_route_displaceable<'db>(
             if prefix_pending.is_some() {
                 return prefix_pending;
             }
+            if cx.budget_exhausted {
+                return None;
+            }
         }
-        let (from, target) = resolve_use_prefix_scope(db, u)?;
+        let (from, target) = resolve_use_prefix_scope(db, u, cx)?;
         if len >= 2 {
             kind_displaceable_in_scope(
                 db,
@@ -365,6 +461,9 @@ fn glob_route_displaceable<'db>(
     cx: &mut CheckCx<'db>,
     min_dep_depth: &mut usize,
 ) -> Option<Mod<'db>> {
+    if !cx.charge_step() {
+        return None;
+    }
     let path = glob_use.path(db).to_opt()?;
     let len = path.data(db).len();
     cx.resolving.insert(glob_use, cx.frame_depth);
@@ -375,8 +474,11 @@ fn glob_route_displaceable<'db>(
             if prefix_pending.is_some() {
                 return prefix_pending;
             }
+            if cx.budget_exhausted {
+                return None;
+            }
         }
-        let (from, mod_scope) = resolve_use_prefix_scope(db, glob_use)?;
+        let (from, mod_scope) = resolve_use_prefix_scope(db, glob_use, cx)?;
         kind_displaceable_in_scope(
             db,
             mod_scope,
@@ -405,6 +507,12 @@ fn kind_displaceable_in_scope<'db>(
     cx: &mut CheckCx<'db>,
     min_dep_depth: &mut usize,
 ) -> Option<Mod<'db>> {
+    if !cx.charge_step() {
+        return None;
+    }
+    if !cx.charge_steps(cx.resolving.len()) {
+        return None;
+    }
     let key = (scope, visible_from, allow_lex, kind, ident, domain);
     let local_dep_depth = cx
         .resolving
@@ -431,6 +539,9 @@ fn kind_displaceable_in_scope<'db>(
     let result = (|| {
         // 1. A visible direct definition is irreplaceable and shadows imports.
         for edge in scope.scope_graph(db).edges(scope) {
+            if !cx.charge_step() {
+                return None;
+            }
             if edge.kind.propagate(db, ident, false) == PropagationResult::Terminated
                 && NameDomain::from_scope(db, edge.dest).intersects(domain)
                 && visible_from.is_none_or(|from| is_scope_visible_from(db, edge.dest, from))
@@ -445,6 +556,9 @@ fn kind_displaceable_in_scope<'db>(
         let mut saw_named_in_domain = false;
         let mut named_displaced_by = None;
         for child in scope.scope_graph(db).child_items(scope) {
+            if !cx.charge_step() {
+                return None;
+            }
             let ItemKind::Use(u) = child else { continue };
             if u.is_glob(db)
                 || u.is_unnamed(db)
@@ -462,7 +576,10 @@ fn kind_displaceable_in_scope<'db>(
             let Some(Partial::Present(UsePathSegment::Ident(tail_ident))) = segs.last() else {
                 continue;
             };
-            let Some((from, target)) = resolve_use_prefix_scope(db, u) else {
+            let Some((from, target)) = resolve_use_prefix_scope(db, u, cx) else {
+                if cx.budget_exhausted {
+                    return None;
+                }
                 continue;
             };
             let directive = if len == 1 {
@@ -472,6 +589,11 @@ fn kind_displaceable_in_scope<'db>(
             };
             let query = EarlyNameQueryId::new(db, *tail_ident, target, directive);
             let picked = resolve_query(db, query).pick(domain);
+            if let Err(NameResolutionError::Ambiguous(cands)) = &picked
+                && !cx.charge_steps(cands.len())
+            {
+                return None;
+            }
             let supplies_domain = match picked {
                 Ok(r) => r.is_visible(db, from),
                 Err(NameResolutionError::Ambiguous(cands)) => {
@@ -515,12 +637,18 @@ fn kind_displaceable_in_scope<'db>(
         }) {
             return Some(m);
         }
+        if cx.budget_exhausted {
+            return None;
+        }
         let imports = &resolve_imports_raw(db, scope.ingot_view(db)).1;
         let mut saw_glob_supplying_kind = false;
         let mut saw_glob_in_domain = false;
         let mut glob_displaced_by = None;
         if let Some(globs) = imports.glob_resolved.get(&scope) {
             for (&glob_use, names) in globs.iter() {
+                if !cx.charge_step() {
+                    return None;
+                }
                 if visible_from.is_some_and(|from| !is_use_visible(db, from, glob_use))
                     || cx.resolving.contains_key(&glob_use)
                 {
@@ -529,6 +657,9 @@ fn kind_displaceable_in_scope<'db>(
                 let Some(rs) = names.get(&ident) else {
                     continue;
                 };
+                if !cx.charge_steps(rs.len().max(1)) {
+                    return None;
+                }
                 if rs.iter().any(|r| r.domain.intersects(domain)) {
                     saw_glob_in_domain = true;
                 }
@@ -567,6 +698,9 @@ fn kind_displaceable_in_scope<'db>(
             if let Some(m) = cx.pending_import(db, scope, Some(ident), domain, None, |_| false) {
                 return Some(m);
             }
+            if cx.budget_exhausted {
+                return None;
+            }
             if let Some(parent) = scope.lex_parent(db) {
                 return kind_displaceable_in_scope(
                     db,
@@ -592,7 +726,7 @@ fn kind_displaceable_in_scope<'db>(
     }
     if sub_dep_depth < my_depth {
         *min_dep_depth = (*min_dep_depth).min(sub_dep_depth);
-    } else {
+    } else if !cx.budget_exhausted {
         cx.displace_memo.insert(key, result);
     }
     result
@@ -606,6 +740,30 @@ pub(crate) fn pending_trait_import<'db>(db: &'db dyn HirAnalysisDb, scope: Scope
 }
 
 impl<'db> CheckCx<'db> {
+    fn charge_step(&mut self) -> bool {
+        if self.budget_exhausted {
+            return false;
+        }
+        self.steps = self.steps.saturating_add(1);
+        if self.step_budget.is_some_and(|b| self.steps > b) {
+            self.budget_exhausted = true;
+            return false;
+        }
+        true
+    }
+
+    fn charge_steps(&mut self, n: usize) -> bool {
+        if self.budget_exhausted {
+            return false;
+        }
+        self.steps = self.steps.saturating_add(n);
+        if self.step_budget.is_some_and(|b| self.steps > b) {
+            self.budget_exhausted = true;
+            return false;
+        }
+        true
+    }
+
     fn pending_import(
         &mut self,
         db: &'db dyn HirAnalysisDb,
@@ -616,6 +774,9 @@ impl<'db> CheckCx<'db> {
         shadowed: impl Fn(&NameDerivation<'db>) -> bool,
     ) -> Option<Mod<'db>> {
         for child in scope.scope_graph(db).child_items(scope) {
+            if !self.charge_step() {
+                return None;
+            }
             let ItemKind::Use(u) = child else { continue };
             // A plain let cannot branch on a match. If a completed glob
             // turns the binding into a refutable pattern, the final body
@@ -646,6 +807,9 @@ impl<'db> CheckCx<'db> {
             {
                 return Some(module);
             }
+            if self.budget_exhausted {
+                return None;
+            }
         }
         None
     }
@@ -661,6 +825,9 @@ impl<'db> CheckCx<'db> {
         bucket: &NameResBucket<'db>,
     ) -> Result<bool, Mod<'db>> {
         let visible_from = self.visible_from.take();
+        if !self.charge_step() {
+            return Ok(false);
+        }
         if let ScopeId::Item(ItemKind::Mod(m)) = scope
             && m.is_pending_mod(db)
         {
@@ -686,11 +853,17 @@ impl<'db> CheckCx<'db> {
             {
                 return Err(module);
             }
+            if self.budget_exhausted {
+                return Ok(false);
+            }
             let mut seen_kinds = FxHashSet::default();
             let mut survivors = 0usize;
             let mut displaced_by = None;
             let mut nested_dep_depth = usize::MAX;
             for res in candidates {
+                if !self.charge_step() {
+                    return Ok(false);
+                }
                 if !seen_kinds.insert(res.kind) {
                     continue;
                 }
@@ -711,6 +884,9 @@ impl<'db> CheckCx<'db> {
                         }
                     }
                     None => survivors += 1,
+                }
+                if self.budget_exhausted {
+                    return Ok(false);
                 }
             }
             if nested_dep_depth < usize::MAX {
@@ -740,6 +916,9 @@ impl<'db> CheckCx<'db> {
                 })
         {
             return Err(module);
+        }
+        if self.budget_exhausted {
+            return Ok(false);
         }
         Ok(matches!(settled, Err(NameResolutionError::NotFound)))
     }
@@ -1070,6 +1249,120 @@ mod d0b {
         assert!(
             evals > 0 && evals <= 200,
             "expected linear displacement evals for composed alias diamond, got {evals}"
+        );
+    }
+
+    #[test]
+    fn any_use_pending_budgeted_bounds_wide_scope_scan() {
+        let mut src = String::from("pub mod dep {\n");
+        for i in 0..40 {
+            src.push_str(&format!("    pub struct S{i} {{}}\n"));
+        }
+        src.push_str("}\npub mod consumer {\n");
+        for i in 0..25 {
+            src.push_str(&format!("    pub use super::dep::S{i}\n"));
+        }
+        src.push_str("}\n");
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(Utf8PathBuf::from("wide_pending_budget.fe"), &src);
+        let (top_mod, _) = db.top_mod(file);
+        let consumer = top_mod
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                ItemKind::Mod(m) if m.name(&db).to_opt()?.data(&db) == "consumer" => Some(m),
+                _ => None,
+            })
+            .expect("consumer mod");
+        let uses: Vec<Use<'_>> = consumer
+            .scope()
+            .child_items(&db)
+            .filter_map(|item| match item {
+                ItemKind::Use(u) if !u.is_synthetic_use(&db) => Some(u),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(uses.len(), 25);
+
+        let (found, steps_low, exhausted) = any_use_pending_budgeted(&db, &uses, 10);
+        assert!(!found);
+        assert!(exhausted, "expected budget exhaustion on wide scope scan");
+        assert!(steps_low <= 11, "expected prompt stop, got {steps_low}");
+    }
+
+    #[test]
+    fn any_use_pending_budgeted_bounds_ambiguous_import_displacement() {
+        let mut src = String::from("pub mod sources {\n");
+        for i in 0..16 {
+            src.push_str(&format!(
+                "    pub mod src_{i} {{ pub mod clash {{ pub struct S {{}} }} }}\n"
+            ));
+        }
+        src.push_str("}\npub mod mid {\n");
+        for i in 0..16 {
+            src.push_str(&format!("    pub use super::sources::src_{i}::*\n"));
+        }
+        src.push_str("}\npub mod consumer {\n    pub use super::mid::clash::S\n}\n");
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(Utf8PathBuf::from("ambig_pending_budget.fe"), &src);
+        let (top_mod, _) = db.top_mod(file);
+        let consumer = top_mod
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                ItemKind::Mod(m) if m.name(&db).to_opt()?.data(&db) == "consumer" => Some(m),
+                _ => None,
+            })
+            .expect("consumer mod");
+        let uses: Vec<Use<'_>> = consumer
+            .scope()
+            .child_items(&db)
+            .filter_map(|item| match item {
+                ItemKind::Use(u) if !u.is_synthetic_use(&db) => Some(u),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(uses.len(), 1);
+
+        // 1. Unbounded run confirms the fixture exercises the Ambiguous displacement path.
+        DISPLACE_EVALS.with(|c| c.set(0));
+        let (found_full, steps_full, exhausted_full) = any_use_pending_budgeted(&db, &uses, 10_000);
+        let evals_full = DISPLACE_EVALS.with(|c| c.get());
+        assert!(!found_full);
+        assert!(!exhausted_full);
+        assert!(
+            evals_full >= 16,
+            "expected ambiguous fixture to evaluate >= 16 candidates, got {evals_full}"
+        );
+
+        // 2. Low budget exhausts during mid's pending_import before displacement begins.
+        DISPLACE_EVALS.with(|c| c.set(0));
+        let (found_early, steps_early, exhausted_early) = any_use_pending_budgeted(&db, &uses, 18);
+        let evals_early = DISPLACE_EVALS.with(|c| c.get());
+        assert!(!found_early);
+        assert!(exhausted_early, "expected early exhaustion");
+        assert_eq!(
+            evals_early, 0,
+            "expected displacement not to start after pending_import exhausted budget, got {evals_early}"
+        );
+        assert!(
+            steps_early <= 20,
+            "expected prompt stop for early budget, got {steps_early}"
+        );
+
+        // 3. Mid budget enters displacement and stops promptly before scanning all 16 candidates.
+        DISPLACE_EVALS.with(|c| c.set(0));
+        let (found_mid, steps_mid, exhausted_mid) = any_use_pending_budgeted(&db, &uses, 40);
+        let evals_mid = DISPLACE_EVALS.with(|c| c.get());
+        assert!(!found_mid);
+        assert!(exhausted_mid, "expected mid-displacement exhaustion");
+        assert!(
+            (1..16).contains(&evals_mid),
+            "expected partial displacement in 1..16, got {evals_mid} (steps_mid={steps_mid}, steps_full={steps_full})"
+        );
+        assert!(
+            steps_mid < steps_full,
+            "expected mid budget steps ({steps_mid}) < full steps ({steps_full})"
         );
     }
 }

@@ -26,9 +26,9 @@ error[3-0073]: invalid operation in const context
  60 │     let _ = field_name(field((u8, u256), 0))
     │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
     │
-    ┌─ src/reflect.fe:268:9
+    ┌─ src/reflect.fe:644:9
     │
-268 │         __reflect_field_name(f)
+644 │         __reflect_field_name(f)
     │         ----------------------- unnamed field has no identifier name
 
 error[3-0073]: invalid operation in const context
