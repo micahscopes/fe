@@ -580,7 +580,15 @@ fn ty_is_ground<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, allow_nominal: b
         TyData::TyApp(abs, arg) => {
             ty_is_ground(db, *abs, allow_nominal) && ty_is_ground(db, *arg, allow_nominal)
         }
-        TyData::ConstTy(const_ty) => const_ty_is_fully_ground(db, *const_ty),
+        TyData::ConstTy(const_ty) => match const_ty.data(db) {
+            ConstTyData::TyParam(param, param_ty) if allow_nominal => {
+                matches!(
+                    param.owner,
+                    ScopeId::Item(ItemKind::Struct(_) | ItemKind::Enum(_))
+                ) && ty_is_ground(db, *param_ty, true)
+            }
+            _ => const_ty_is_fully_ground(db, *const_ty),
+        },
         TyData::TyBase(_) | TyData::Never => true,
     }
 }
@@ -599,7 +607,10 @@ fn trait_inst_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, inst: TraitInstId
             .all(|ty| ty_is_fully_ground(db, ty))
 }
 
-fn sem_const_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, value: SemConstId<'db>) -> bool {
+pub(crate) fn sem_const_is_fully_ground<'db>(
+    db: &'db dyn HirAnalysisDb,
+    value: SemConstId<'db>,
+) -> bool {
     match value.value(db) {
         SemConstValue::Unit => true,
         SemConstValue::Type(ty) => ty_is_fully_ground(db, ty.represented),

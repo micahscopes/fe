@@ -56,9 +56,24 @@ pub(crate) const COMPILE_TIME_SPEC: RegisteredItemSpec = CONST_ROOT_SPEC;
 pub(crate) const FIELD_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "Field");
 pub(crate) const VARIANT_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "Variant");
 pub(crate) const ATTR_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "Attr");
+pub(crate) const DECL_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "Decl");
+pub(crate) const MODULE_VIEW_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "ModuleView");
+pub(crate) const KIND_VIEW_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "KindView");
+pub(crate) const CONST_ARG_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "ConstArg");
+pub(crate) const ATTR_VAL_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "AttrVal");
 pub(crate) const TYPE_KIND_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "TypeKind");
 pub(crate) const ATTR_VALUE_KIND_SPEC: RegisteredItemSpec =
     core_spec(&["reflect"], "AttrValueKind");
+pub(crate) const DECL_KIND_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "DeclKind");
+pub(crate) const DECL_VISIBILITY_SPEC: RegisteredItemSpec =
+    core_spec(&["reflect"], "DeclVisibility");
+pub(crate) const MODULE_ENTRY_KIND_SPEC: RegisteredItemSpec =
+    core_spec(&["reflect"], "ModuleEntryKind");
+pub(crate) const KIND_TAG_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "KindTag");
+pub(crate) const GENERIC_PARAM_KIND_SPEC: RegisteredItemSpec =
+    core_spec(&["reflect"], "GenericParamKind");
+pub(crate) const CONST_ARG_STATUS_SPEC: RegisteredItemSpec =
+    core_spec(&["reflect"], "ConstArgStatus");
 pub(crate) const TYPE_DESC_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "TypeDesc");
 pub(crate) const FIELD_DESC_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "FieldDesc");
 pub(crate) const VARIANT_DESC_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "VariantDesc");
@@ -110,6 +125,11 @@ pub(crate) const REQUIRED_CORE_TYPE_SPECS: &[RegisteredItemSpec] = &[
     FIELD_SPEC,
     VARIANT_SPEC,
     ATTR_SPEC,
+    DECL_SPEC,
+    MODULE_VIEW_SPEC,
+    KIND_VIEW_SPEC,
+    CONST_ARG_SPEC,
+    ATTR_VAL_SPEC,
     TYPE_DESC_SPEC,
     FIELD_DESC_SPEC,
     VARIANT_DESC_SPEC,
@@ -565,9 +585,151 @@ pub(crate) const TEMPLATE_INSPECT_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
     ],
 };
 
+pub(crate) const DECL_KIND_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: DECL_KIND_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "Mod",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Struct",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Enum",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Contract",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "TypeAlias",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Func",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Trait",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Const",
+            payload: CoreVariantPayload::Unit,
+        },
+    ],
+};
+
+pub(crate) const DECL_VISIBILITY_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: DECL_VISIBILITY_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "Public",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "PubIngot",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "PubSuper",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Private",
+            payload: CoreVariantPayload::Unit,
+        },
+    ],
+};
+
+pub(crate) const MODULE_ENTRY_KIND_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: MODULE_ENTRY_KIND_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "Definition",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Alias",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "ReExport",
+            payload: CoreVariantPayload::Unit,
+        },
+    ],
+};
+
+pub(crate) const KIND_TAG_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: KIND_TAG_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "Star",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Arrow",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "ConstArrow",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Const",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Other",
+            payload: CoreVariantPayload::Unit,
+        },
+    ],
+};
+
+pub(crate) const GENERIC_PARAM_KIND_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: GENERIC_PARAM_KIND_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "Type",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Const",
+            payload: CoreVariantPayload::Unit,
+        },
+    ],
+};
+
+pub(crate) const CONST_ARG_STATUS_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: CONST_ARG_STATUS_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "Value",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Param",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Symbolic",
+            payload: CoreVariantPayload::Unit,
+        },
+    ],
+};
+
 pub(crate) const CORE_ENUM_SPECS: &[CoreEnumSpec] = &[
     TYPE_KIND_ENUM_SPEC,
     ATTR_VALUE_KIND_ENUM_SPEC,
+    DECL_KIND_ENUM_SPEC,
+    DECL_VISIBILITY_ENUM_SPEC,
+    MODULE_ENTRY_KIND_ENUM_SPEC,
+    KIND_TAG_ENUM_SPEC,
+    GENERIC_PARAM_KIND_ENUM_SPEC,
+    CONST_ARG_STATUS_ENUM_SPEC,
     BIND_MODE_ENUM_SPEC,
     DIAG_SITE_ENUM_SPEC,
     CODE_CATEGORY_ENUM_SPEC,
@@ -695,6 +857,7 @@ enum ContractTy {
     Bool,
     U8,
     I8,
+    U256,
     Usize,
     Never,
     Type,
@@ -766,15 +929,27 @@ const CT_TYPE: ContractTy = ContractTy::Type;
 const CT_BOOL: ContractTy = ContractTy::Bool;
 const CT_U8: ContractTy = ContractTy::U8;
 const CT_I8: ContractTy = ContractTy::I8;
+const CT_U256: ContractTy = ContractTy::U256;
 const CT_USIZE: ContractTy = ContractTy::Usize;
 const CT_NEVER: ContractTy = ContractTy::Never;
 const CT_FIELD: ContractTy = ContractTy::Item(FIELD_SPEC);
 const CT_VARIANT: ContractTy = ContractTy::Item(VARIANT_SPEC);
 const CT_ATTR: ContractTy = ContractTy::Item(ATTR_SPEC);
+const CT_DECL: ContractTy = ContractTy::Item(DECL_SPEC);
+const CT_MODULE_VIEW: ContractTy = ContractTy::Item(MODULE_VIEW_SPEC);
+const CT_KIND_VIEW: ContractTy = ContractTy::Item(KIND_VIEW_SPEC);
+const CT_CONST_ARG: ContractTy = ContractTy::Item(CONST_ARG_SPEC);
+const CT_ATTR_VAL: ContractTy = ContractTy::Item(ATTR_VAL_SPEC);
 const CT_IDENT: ContractTy = ContractTy::Item(IDENT_SPEC);
 const CT_ASSET: ContractTy = ContractTy::Item(ASSET_SPEC);
 const CT_TYPE_KIND: ContractTy = ContractTy::Item(TYPE_KIND_SPEC);
 const CT_ATTR_VALUE_KIND: ContractTy = ContractTy::Item(ATTR_VALUE_KIND_SPEC);
+const CT_DECL_KIND: ContractTy = ContractTy::Item(DECL_KIND_SPEC);
+const CT_DECL_VISIBILITY: ContractTy = ContractTy::Item(DECL_VISIBILITY_SPEC);
+const CT_MODULE_ENTRY_KIND: ContractTy = ContractTy::Item(MODULE_ENTRY_KIND_SPEC);
+const CT_KIND_TAG: ContractTy = ContractTy::Item(KIND_TAG_SPEC);
+const CT_GENERIC_PARAM_KIND: ContractTy = ContractTy::Item(GENERIC_PARAM_KIND_SPEC);
+const CT_CONST_ARG_STATUS: ContractTy = ContractTy::Item(CONST_ARG_STATUS_SPEC);
 const CT_TYPE_DESC: ContractTy = ContractTy::Item(TYPE_DESC_SPEC);
 const CT_BIND_MODE: ContractTy = ContractTy::Item(BIND_MODE_SPEC);
 const CT_DIAG_SITE: ContractTy = ContractTy::Item(DIAG_SITE_SPEC);
@@ -833,6 +1008,170 @@ const CORE_INTRINSIC_SPECS: &[CoreIntrinsicSpec] = &[
     reflect_intrinsic("__reflect_app_arg", &[CT_TYPE, CT_USIZE], CT_TYPE),
     reflect_intrinsic("__reflect_all_fields_visible", &[CT_TYPE], CT_BOOL),
     reflect_intrinsic("__reflect_type_name", &[CT_TYPE], CT_IDENT),
+    reflect_intrinsic("__reflect_decl_of", &[CT_TYPE], CT_DECL),
+    reflect_intrinsic("__reflect_decl_eq", &[CT_DECL, CT_DECL], CT_BOOL),
+    reflect_intrinsic("__reflect_decl_name", &[CT_DECL], CT_IDENT),
+    reflect_intrinsic("__reflect_decl_kind", &[CT_DECL], CT_DECL_KIND),
+    reflect_intrinsic("__reflect_decl_visibility", &[CT_DECL], CT_DECL_VISIBILITY),
+    reflect_intrinsic("__reflect_decl_is_visible", &[CT_DECL], CT_BOOL),
+    reflect_intrinsic("__reflect_decl_path_len", &[CT_DECL], CT_USIZE),
+    reflect_intrinsic(
+        "__reflect_decl_path_segment",
+        &[CT_DECL, CT_USIZE],
+        CT_IDENT,
+    ),
+    reflect_intrinsic("__reflect_decl_site", &[CT_DECL], CT_SOURCE_SITE),
+    reflect_intrinsic("__reflect_decl_type", &[CT_DECL], CT_TYPE),
+    reflect_intrinsic("__reflect_decl_open_type", &[CT_DECL], CT_TYPE),
+    reflect_intrinsic("__reflect_decl_attr_count", &[CT_DECL], CT_USIZE),
+    reflect_intrinsic("__reflect_decl_attr", &[CT_DECL, CT_USIZE], CT_ATTR),
+    reflect_intrinsic("__reflect_owner_module", &[CT_DECL], CT_MODULE_VIEW),
+    reflect_intrinsic("__reflect_decl_as_module", &[CT_DECL], CT_MODULE_VIEW),
+    reflect_intrinsic("__reflect_module_decl", &[CT_MODULE_VIEW], CT_DECL),
+    reflect_intrinsic("__reflect_module_entry_count", &[CT_MODULE_VIEW], CT_USIZE),
+    reflect_intrinsic(
+        "__reflect_module_entry_name",
+        &[CT_MODULE_VIEW, CT_USIZE],
+        CT_IDENT,
+    ),
+    reflect_intrinsic(
+        "__reflect_module_entry_kind",
+        &[CT_MODULE_VIEW, CT_USIZE],
+        CT_MODULE_ENTRY_KIND,
+    ),
+    reflect_intrinsic(
+        "__reflect_module_entry_decl",
+        &[CT_MODULE_VIEW, CT_USIZE],
+        CT_DECL,
+    ),
+    reflect_intrinsic(
+        "__reflect_module_entry_visibility",
+        &[CT_MODULE_VIEW, CT_USIZE],
+        CT_DECL_VISIBILITY,
+    ),
+    reflect_intrinsic(
+        "__reflect_module_entry_site",
+        &[CT_MODULE_VIEW, CT_USIZE],
+        CT_SOURCE_SITE,
+    ),
+    reflect_intrinsic(
+        "__reflect_variant_all_fields_visible",
+        &[CT_VARIANT],
+        CT_BOOL,
+    ),
+    reflect_intrinsic("__reflect_field_is_named", &[CT_FIELD], CT_BOOL),
+    reflect_intrinsic("__reflect_array_elem", &[CT_TYPE], CT_TYPE),
+    reflect_intrinsic("__reflect_array_len", &[CT_TYPE], CT_USIZE),
+    reflect_intrinsic("__reflect_int_bit_width", &[CT_TYPE], CT_USIZE),
+    reflect_intrinsic("__reflect_int_is_signed", &[CT_TYPE], CT_BOOL),
+    reflect_intrinsic("__reflect_int_is_pointer_sized", &[CT_TYPE], CT_BOOL),
+    reflect_intrinsic("__reflect_type_kind", &[CT_TYPE], CT_KIND_VIEW),
+    reflect_intrinsic("__reflect_kind_tag", &[CT_KIND_VIEW], CT_KIND_TAG),
+    reflect_intrinsic("__reflect_kind_arity", &[CT_KIND_VIEW], CT_USIZE),
+    reflect_intrinsic("__reflect_kind_param", &[CT_KIND_VIEW], CT_KIND_VIEW),
+    reflect_intrinsic("__reflect_kind_result", &[CT_KIND_VIEW], CT_KIND_VIEW),
+    reflect_intrinsic("__reflect_kind_const_ty", &[CT_KIND_VIEW], CT_TYPE),
+    reflect_intrinsic("__reflect_kind_eq", &[CT_KIND_VIEW, CT_KIND_VIEW], CT_BOOL),
+    reflect_intrinsic("__reflect_decl_generic_param_count", &[CT_DECL], CT_USIZE),
+    reflect_intrinsic(
+        "__reflect_decl_generic_param_kind",
+        &[CT_DECL, CT_USIZE],
+        CT_GENERIC_PARAM_KIND,
+    ),
+    reflect_intrinsic(
+        "__reflect_decl_generic_param_name",
+        &[CT_DECL, CT_USIZE],
+        CT_IDENT,
+    ),
+    reflect_intrinsic(
+        "__reflect_decl_generic_param_ty",
+        &[CT_DECL, CT_USIZE],
+        CT_TYPE,
+    ),
+    reflect_intrinsic(
+        "__reflect_decl_generic_param_const_ty",
+        &[CT_DECL, CT_USIZE],
+        CT_TYPE,
+    ),
+    reflect_intrinsic(
+        "__reflect_decl_generic_param_const",
+        &[CT_DECL, CT_USIZE],
+        CT_CONST_ARG,
+    ),
+    reflect_intrinsic(
+        "__reflect_app_arg_kind",
+        &[CT_TYPE, CT_USIZE],
+        CT_GENERIC_PARAM_KIND,
+    ),
+    reflect_intrinsic("__reflect_app_type_arg", &[CT_TYPE, CT_USIZE], CT_TYPE),
+    reflect_intrinsic(
+        "__reflect_app_const_arg",
+        &[CT_TYPE, CT_USIZE],
+        CT_CONST_ARG,
+    ),
+    reflect_intrinsic(
+        "__reflect_const_arg_eq",
+        &[CT_CONST_ARG, CT_CONST_ARG],
+        CT_BOOL,
+    ),
+    reflect_intrinsic(
+        "__reflect_const_arg_status",
+        &[CT_CONST_ARG],
+        CT_CONST_ARG_STATUS,
+    ),
+    reflect_intrinsic("__reflect_const_arg_ty", &[CT_CONST_ARG], CT_TYPE),
+    reflect_intrinsic("__reflect_const_arg_param_name", &[CT_CONST_ARG], CT_IDENT),
+    reflect_intrinsic("__reflect_const_arg_as_bool", &[CT_CONST_ARG], CT_BOOL),
+    reflect_intrinsic("__reflect_const_arg_fits_usize", &[CT_CONST_ARG], CT_BOOL),
+    reflect_intrinsic("__reflect_const_arg_as_usize", &[CT_CONST_ARG], CT_USIZE),
+    reflect_intrinsic("__reflect_const_arg_as_u256", &[CT_CONST_ARG], CT_U256),
+    reflect_intrinsic("__reflect_attr_has_args", &[CT_ATTR], CT_BOOL),
+    reflect_intrinsic("__reflect_attr_has_value", &[CT_ATTR], CT_BOOL),
+    reflect_intrinsic("__reflect_attr_path_len", &[CT_ATTR], CT_USIZE),
+    reflect_intrinsic(
+        "__reflect_attr_path_segment",
+        &[CT_ATTR, CT_USIZE],
+        CT_IDENT,
+    ),
+    reflect_intrinsic("__reflect_attr_site", &[CT_ATTR], CT_SOURCE_SITE),
+    reflect_intrinsic("__reflect_attr_value", &[CT_ATTR], CT_ATTR_VAL),
+    reflect_intrinsic("__reflect_attr_arg_has_key", &[CT_ATTR, CT_USIZE], CT_BOOL),
+    reflect_intrinsic("__reflect_attr_arg_key_len", &[CT_ATTR, CT_USIZE], CT_USIZE),
+    reflect_intrinsic(
+        "__reflect_attr_arg_key_segment",
+        &[CT_ATTR, CT_USIZE, CT_USIZE],
+        CT_IDENT,
+    ),
+    reflect_intrinsic(
+        "__reflect_attr_arg_has_value",
+        &[CT_ATTR, CT_USIZE],
+        CT_BOOL,
+    ),
+    reflect_intrinsic(
+        "__reflect_attr_arg_value",
+        &[CT_ATTR, CT_USIZE],
+        CT_ATTR_VAL,
+    ),
+    reflect_intrinsic(
+        "__reflect_attr_arg_site",
+        &[CT_ATTR, CT_USIZE],
+        CT_SOURCE_SITE,
+    ),
+    reflect_intrinsic(
+        "__reflect_attr_val_kind",
+        &[CT_ATTR_VAL],
+        CT_ATTR_VALUE_KIND,
+    ),
+    reflect_intrinsic("__reflect_attr_val_ident", &[CT_ATTR_VAL], CT_IDENT),
+    reflect_intrinsic("__reflect_attr_val_bool", &[CT_ATTR_VAL], CT_BOOL),
+    reflect_intrinsic("__reflect_attr_val_fits_usize", &[CT_ATTR_VAL], CT_BOOL),
+    reflect_intrinsic("__reflect_attr_val_usize", &[CT_ATTR_VAL], CT_USIZE),
+    reflect_intrinsic("__reflect_attr_val_str_len", &[CT_ATTR_VAL], CT_USIZE),
+    reflect_intrinsic(
+        "__reflect_attr_val_str_byte_at",
+        &[CT_ATTR_VAL, CT_USIZE],
+        CT_U8,
+    ),
     meta_intrinsic(
         "__meta_ident",
         GEN_CONST_USIZE,
@@ -1975,6 +2314,7 @@ fn validate_contract_ty<'db>(
         ContractTy::Bool => TyId::bool(db),
         ContractTy::U8 => TyId::u8(db),
         ContractTy::I8 => TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::I8))),
+        ContractTy::U256 => TyId::u256(db),
         ContractTy::Usize => TyId::usize(db),
         ContractTy::Never => TyId::never(db),
         ContractTy::Type => TyId::type_ty(db),

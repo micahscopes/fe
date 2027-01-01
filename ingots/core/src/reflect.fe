@@ -1,5 +1,5 @@
 use super::marker::Copy
-use super::meta::Ident
+use super::meta::{Ident, SourceSite}
 use super::ops::Eq
 
 struct Private {}
@@ -45,6 +45,239 @@ pub struct Attr {
 }
 
 impl Copy for Attr {}
+
+/// A canonical reflected declaration identity (`mod`, `struct`, `enum`,
+/// `contract`, `type` alias, `fn`, `trait`, or `const`). Equality compares
+/// declaration identity rather than leaf spelling or source location.
+/// Compile-time-only.
+pub struct Decl {
+    unsafe seal: Private,
+}
+
+impl Copy for Decl {}
+
+/// A snapshot-scoped view over the direct visible entries of an accessible,
+/// finalized module in deterministic order. Never performs recursive scans.
+/// Compile-time-only.
+pub struct ModuleView {
+    unsafe seal: Private,
+}
+
+impl Copy for ModuleView {}
+
+/// A structural view of a reflected type or constructor's kind (`*`,
+/// `K1 -> K2`, `const T -> K`, `const`, or `Other`), inspectable without
+/// forcing layout of opaque formal parameters. Compile-time-only.
+pub struct KindView {
+    unsafe seal: Private,
+}
+
+impl Copy for KindView {}
+
+/// A canonical const generic parameter binder or applied const argument.
+/// Compile-time-only.
+pub struct ConstArg {
+    unsafe seal: Private,
+}
+
+impl Copy for ConstArg {}
+
+/// A handle to the payload of a top-level attribute assignment (`#[a = v]`)
+/// or an attribute argument (`#[a(k = v)]`). Compile-time-only.
+pub struct AttrVal {
+    unsafe seal: Private,
+}
+
+impl Copy for AttrVal {}
+
+/// Category of a reflected declaration handle.
+pub enum DeclKind {
+    Mod,
+    Struct,
+    Enum,
+    Contract,
+    TypeAlias,
+    Func,
+    Trait,
+    Const,
+}
+
+impl Copy for DeclKind {}
+
+impl DeclKind {
+    pub const fn tag(self) -> usize {
+        match self {
+            DeclKind::Mod => 0,
+            DeclKind::Struct => 1,
+            DeclKind::Enum => 2,
+            DeclKind::Contract => 3,
+            DeclKind::TypeAlias => 4,
+            DeclKind::Func => 5,
+            DeclKind::Trait => 6,
+            DeclKind::Const => 7,
+        }
+    }
+}
+
+impl Eq for DeclKind {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Declared visibility modifier of a reflected declaration or re-export.
+pub enum DeclVisibility {
+    Public,
+    PubIngot,
+    PubSuper,
+    Private,
+}
+
+impl Copy for DeclVisibility {}
+
+impl DeclVisibility {
+    pub const fn tag(self) -> usize {
+        match self {
+            DeclVisibility::Public => 0,
+            DeclVisibility::PubIngot => 1,
+            DeclVisibility::PubSuper => 2,
+            DeclVisibility::Private => 3,
+        }
+    }
+}
+
+impl Eq for DeclVisibility {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// How an entry appears inside a `ModuleView`.
+pub enum ModuleEntryKind {
+    Definition,
+    Alias,
+    ReExport,
+}
+
+impl Copy for ModuleEntryKind {}
+
+impl ModuleEntryKind {
+    pub const fn tag(self) -> usize {
+        match self {
+            ModuleEntryKind::Definition => 0,
+            ModuleEntryKind::Alias => 1,
+            ModuleEntryKind::ReExport => 2,
+        }
+    }
+}
+
+impl Eq for ModuleEntryKind {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Outermost constructor of a `KindView`.
+pub enum KindTag {
+    Star,
+    Arrow,
+    ConstArrow,
+    Const,
+    Other,
+}
+
+impl Copy for KindTag {}
+
+impl KindTag {
+    pub const fn tag(self) -> usize {
+        match self {
+            KindTag::Star => 0,
+            KindTag::Arrow => 1,
+            KindTag::ConstArrow => 2,
+            KindTag::Const => 3,
+            KindTag::Other => 4,
+        }
+    }
+}
+
+impl Eq for KindTag {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Whether a generic parameter or applied generic argument carries a type or a const.
+pub enum GenericParamKind {
+    Type,
+    Const,
+}
+
+impl Copy for GenericParamKind {}
+
+impl GenericParamKind {
+    pub const fn tag(self) -> usize {
+        match self {
+            GenericParamKind::Type => 0,
+            GenericParamKind::Const => 1,
+        }
+    }
+}
+
+impl Eq for GenericParamKind {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Evaluation state of a reflected const generic binder or argument.
+pub enum ConstArgStatus {
+    Value,
+    Param,
+    Symbolic,
+}
+
+impl Copy for ConstArgStatus {}
+
+impl ConstArgStatus {
+    pub const fn tag(self) -> usize {
+        match self {
+            ConstArgStatus::Value => 0,
+            ConstArgStatus::Param => 1,
+            ConstArgStatus::Symbolic => 2,
+        }
+    }
+}
+
+impl Eq for ConstArgStatus {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Surface form of a retained normal attribute (`#[a]`, `#[a = v]`, or `#[a(...)]`).
+pub enum AttrForm {
+    Bare,
+    Value,
+    Call,
+}
+
+impl Copy for AttrForm {}
+
+impl AttrForm {
+    pub const fn tag(self) -> usize {
+        match self {
+            AttrForm::Bare => 0,
+            AttrForm::Value => 1,
+            AttrForm::Call => 2,
+        }
+    }
+}
+
+impl Eq for AttrForm {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
 
 /// A plain identifier, integer, boolean or string keeps its kind in `#[a = v]`.
 /// Other assignments, including byte literals and qualified paths, are `Opaque`.
@@ -559,6 +792,420 @@ pub fn type_name(_ t: Type) -> Ident uses (Reflect) {
     __reflect_type_name(t)
 }
 
+// ---------------------------------------------------------------------------
+// Declarations, nominal paths, visibility, and diagnostic sites
+// ---------------------------------------------------------------------------
+
+/// Opens the canonical declaration identity for a nominal struct, enum, or
+/// contract type (unapplied, partially applied, or fully applied). Refuses
+/// non-nominal types and opaque formal parameters.
+pub fn decl_of(_ t: Type) -> Decl uses (Reflect) {
+    __reflect_decl_of(t)
+}
+
+/// Compares two declaration handles by canonical identity, not leaf name.
+pub fn decl_eq(_ a: Decl, _ b: Decl) -> bool uses (Reflect) {
+    __reflect_decl_eq(a, b)
+}
+
+/// Returns the leaf display identifier name of declaration `d`. For a root
+/// module, uses the configured package name when it is a valid Fe identifier,
+/// falling back to the root module filename otherwise. Use `decl_eq` for
+/// canonical cross-package declaration identity.
+pub fn decl_name(_ d: Decl) -> Ident uses (Reflect) {
+    __reflect_decl_name(d)
+}
+
+/// Returns the item category of declaration `d`.
+pub fn decl_kind(_ d: Decl) -> DeclKind uses (Reflect) {
+    __reflect_decl_kind(d)
+}
+
+/// Returns the declared visibility modifier of declaration `d`.
+pub fn decl_visibility(_ d: Decl) -> DeclVisibility uses (Reflect) {
+    __reflect_decl_visibility(d)
+}
+
+/// Returns `true` if declaration `d` is visible from the caller's scope.
+pub fn decl_is_visible(_ d: Decl) -> bool uses (Reflect) {
+    __reflect_decl_is_visible(d)
+}
+
+/// Returns the number of segments in the owning module path of declaration `d`.
+pub fn decl_path_len(_ d: Decl) -> usize uses (Reflect) {
+    __reflect_decl_path_len(d)
+}
+
+/// Returns segment `index` (from root `0`) of the owning module display path
+/// of `d`. Root segments use the same display fallback as `decl_name`; use
+/// `decl_eq` for canonical identity when package names are not valid Fe identifiers.
+pub fn decl_path_segment(_ d: Decl, _ index: usize) -> Ident uses (Reflect) {
+    __reflect_decl_path_segment(d, index)
+}
+
+/// Returns the source diagnostic anchor for declaration `d`.
+pub fn decl_site(_ d: Decl) -> SourceSite uses (Reflect) {
+    __reflect_decl_site(d)
+}
+
+/// Converts a visible `struct`, `enum`, `contract`, or zero-parameter `type`
+/// alias declaration to its `Type` (unapplied constructor if generic).
+pub fn decl_type(_ d: Decl) -> Type uses (Reflect) {
+    __reflect_decl_type(d)
+}
+
+/// Opens a visible `struct` or `enum` declaration applied to its own formal
+/// parameters so generic bodies can be inspected without concrete arguments.
+pub fn decl_open_type(_ d: Decl) -> Type uses (Reflect) {
+    __reflect_decl_open_type(d)
+}
+
+/// Returns the number of retained normal source attributes on visible `d`.
+pub fn decl_attr_count(_ d: Decl) -> usize uses (Reflect) {
+    __reflect_decl_attr_count(d)
+}
+
+/// Returns the `index`-th retained normal source attribute on visible `d`.
+pub fn decl_attr(_ d: Decl, _ index: usize) -> Attr uses (Reflect) {
+    __reflect_decl_attr(d, index)
+}
+
+// ---------------------------------------------------------------------------
+// Scoped finalized module views (non-recursive)
+// ---------------------------------------------------------------------------
+
+/// Opens the direct owning module of visible declaration `d`. Fails closed if
+/// `d` or its owning module chain is inaccessible or not yet finalized.
+pub fn owner_module(_ d: Decl) -> ModuleView uses (Reflect) {
+    __reflect_owner_module(d)
+}
+
+/// Opens a `mod` declaration directly as a `ModuleView`. Fails closed if the
+/// module chain is inaccessible or not yet finalized.
+pub fn decl_as_module(_ d: Decl) -> ModuleView uses (Reflect) {
+    __reflect_decl_as_module(d)
+}
+
+/// Convenience wrapper returning the owning module of nominal type `t`.
+pub fn type_module(_ t: Type) -> ModuleView uses (Reflect) {
+    owner_module(decl_of(t))
+}
+
+/// Returns the declaration handle for module view `m`.
+pub fn module_decl(_ m: ModuleView) -> Decl uses (Reflect) {
+    __reflect_module_decl(m)
+}
+
+/// Returns the number of direct visible entries in module view `m`.
+pub fn module_entry_count(_ m: ModuleView) -> usize uses (Reflect) {
+    __reflect_module_entry_count(m)
+}
+
+/// Returns the visible binding name of entry `index` in module view `m`.
+pub fn module_entry_name(_ m: ModuleView, _ index: usize) -> Ident uses (Reflect) {
+    __reflect_module_entry_name(m, index)
+}
+
+/// Returns whether entry `index` is a definition, type alias, or re-export.
+pub fn module_entry_kind(_ m: ModuleView, _ index: usize) -> ModuleEntryKind uses (Reflect) {
+    __reflect_module_entry_kind(m, index)
+}
+
+/// Returns the canonical target declaration identity of entry `index`.
+pub fn module_entry_decl(_ m: ModuleView, _ index: usize) -> Decl uses (Reflect) {
+    __reflect_module_entry_decl(m, index)
+}
+
+/// Returns the visibility of entry `index` in module view `m`.
+pub fn module_entry_visibility(_ m: ModuleView, _ index: usize) -> DeclVisibility uses (Reflect) {
+    __reflect_module_entry_visibility(m, index)
+}
+
+/// Returns the source diagnostic anchor for entry `index` (the `use` item for
+/// re-exports, or the declaration site for definitions and aliases).
+pub fn module_entry_site(_ m: ModuleView, _ index: usize) -> SourceSite uses (Reflect) {
+    __reflect_module_entry_site(m, index)
+}
+
+// ---------------------------------------------------------------------------
+// ADT completeness, arrays, and primitive integer structure
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when all declared payload fields of variant `v` are visible
+/// to the caller without disclosing the count of hidden fields.
+pub fn variant_all_fields_visible(_ v: Variant) -> bool uses (Reflect) {
+    __reflect_variant_all_fields_visible(v)
+}
+
+/// Returns `true` for named struct or record-variant fields, and `false` for
+/// positional tuple or tuple-variant fields.
+pub fn field_is_named(_ f: Field) -> bool uses (Reflect) {
+    __reflect_field_is_named(f)
+}
+
+/// Returns the element `Type` of an array type `[T; N]`.
+pub fn array_elem(_ t: Type) -> Type uses (Reflect) {
+    __reflect_array_elem(t)
+}
+
+/// Returns the concrete `usize` length of an array type `[T; N]`. Refuses
+/// symbolic or abstract lengths.
+pub fn array_len(_ t: Type) -> usize uses (Reflect) {
+    __reflect_array_len(t)
+}
+
+/// Returns the target-exact bit width of a primitive integer type.
+pub fn int_bit_width(_ t: Type) -> usize uses (Reflect) {
+    __reflect_int_bit_width(t)
+}
+
+/// Returns `true` for signed primitive integer types (`i8..i256`, `isize`).
+pub fn int_is_signed(_ t: Type) -> bool uses (Reflect) {
+    __reflect_int_is_signed(t)
+}
+
+/// Returns `true` for pointer-sized primitive integer types (`isize`, `usize`).
+pub fn int_is_pointer_sized(_ t: Type) -> bool uses (Reflect) {
+    __reflect_int_is_pointer_sized(t)
+}
+
+// ---------------------------------------------------------------------------
+// Kinds, formal generic parameters, and typed kinded applications
+// ---------------------------------------------------------------------------
+
+/// Returns the structural kind of `t`. Accepts concrete types, constructors,
+/// and opaque formal type parameters without forcing layout.
+pub fn type_kind(_ t: Type) -> KindView uses (Reflect) {
+    __reflect_type_kind(t)
+}
+
+/// Returns the outermost constructor tag of kind `k`.
+pub fn kind_tag(_ k: KindView) -> KindTag uses (Reflect) {
+    __reflect_kind_tag(k)
+}
+
+/// Returns the number of parameter arrows in kind `k`.
+pub fn kind_arity(_ k: KindView) -> usize uses (Reflect) {
+    __reflect_kind_arity(k)
+}
+
+/// Returns the parameter kind of a type-arrow kind `K1 -> K2`.
+pub fn kind_param(_ k: KindView) -> KindView uses (Reflect) {
+    __reflect_kind_param(k)
+}
+
+/// Returns the result kind of a type-arrow or const-arrow kind.
+pub fn kind_result(_ k: KindView) -> KindView uses (Reflect) {
+    __reflect_kind_result(k)
+}
+
+/// Returns the declared const parameter type of a const-arrow kind.
+pub fn kind_const_ty(_ k: KindView) -> Type uses (Reflect) {
+    __reflect_kind_const_ty(k)
+}
+
+/// Compares two kind views structurally.
+pub fn kind_eq(_ a: KindView, _ b: KindView) -> bool uses (Reflect) {
+    __reflect_kind_eq(a, b)
+}
+
+/// Returns the number of explicit generic parameters declared on visible `d`.
+pub fn decl_generic_param_count(_ d: Decl) -> usize uses (Reflect) {
+    __reflect_decl_generic_param_count(d)
+}
+
+/// Returns whether generic parameter `index` on `d` is a type or const parameter.
+pub fn decl_generic_param_kind(_ d: Decl, _ index: usize) -> GenericParamKind uses (Reflect) {
+    __reflect_decl_generic_param_kind(d, index)
+}
+
+/// Returns the declared identifier name of generic parameter `index` on `d`.
+pub fn decl_generic_param_name(_ d: Decl, _ index: usize) -> Ident uses (Reflect) {
+    __reflect_decl_generic_param_name(d, index)
+}
+
+/// Returns the formal type parameter binder at `index` on `d`. Refuses const parameters.
+pub fn decl_generic_param_ty(_ d: Decl, _ index: usize) -> Type uses (Reflect) {
+    __reflect_decl_generic_param_ty(d, index)
+}
+
+/// Returns the declared type of const generic parameter `index` on `d`. Refuses type parameters.
+pub fn decl_generic_param_const_ty(_ d: Decl, _ index: usize) -> Type uses (Reflect) {
+    __reflect_decl_generic_param_const_ty(d, index)
+}
+
+/// Returns the formal const parameter binder handle at `index` on `d`. Refuses type parameters.
+pub fn decl_generic_param_const(_ d: Decl, _ index: usize) -> ConstArg uses (Reflect) {
+    __reflect_decl_generic_param_const(d, index)
+}
+
+/// Returns whether applied argument `index` on `t` is a type or const argument.
+pub fn app_arg_kind(_ t: Type, _ index: usize) -> GenericParamKind uses (Reflect) {
+    __reflect_app_arg_kind(t, index)
+}
+
+/// Returns applied type argument `index` on `t`. Refuses const arguments.
+pub fn app_type_arg(_ t: Type, _ index: usize) -> Type uses (Reflect) {
+    __reflect_app_type_arg(t, index)
+}
+
+/// Returns applied const argument `index` on `t`. Refuses type arguments.
+pub fn app_const_arg(_ t: Type, _ index: usize) -> ConstArg uses (Reflect) {
+    __reflect_app_const_arg(t, index)
+}
+
+/// Compares two const arguments by canonical identity.
+pub fn const_arg_eq(_ a: ConstArg, _ b: ConstArg) -> bool uses (Reflect) {
+    __reflect_const_arg_eq(a, b)
+}
+
+/// Reports whether const argument `c` is a concrete value (including closed
+/// unit-variant enum and aggregate constants), a formal param, or symbolic.
+/// Failed const evaluations abort evaluation rather than reporting `Symbolic`.
+pub fn const_arg_status(_ c: ConstArg) -> ConstArgStatus uses (Reflect) {
+    __reflect_const_arg_status(c)
+}
+
+/// Returns the declared type of const argument `c`.
+pub fn const_arg_ty(_ c: ConstArg) -> Type uses (Reflect) {
+    __reflect_const_arg_ty(c)
+}
+
+/// Returns the identifier name of a formal const parameter binder.
+pub fn const_arg_param_name(_ c: ConstArg) -> Ident uses (Reflect) {
+    __reflect_const_arg_param_name(c)
+}
+
+/// Projects a closed boolean const argument.
+pub fn const_arg_as_bool(_ c: ConstArg) -> bool uses (Reflect) {
+    __reflect_const_arg_as_bool(c)
+}
+
+/// Returns `true` when `c` is a closed non-negative integer fitting target `usize`.
+pub fn const_arg_fits_usize(_ c: ConstArg) -> bool uses (Reflect) {
+    __reflect_const_arg_fits_usize(c)
+}
+
+/// Projects a closed non-negative integer const argument to target `usize`.
+pub fn const_arg_as_usize(_ c: ConstArg) -> usize uses (Reflect) {
+    __reflect_const_arg_as_usize(c)
+}
+
+/// Projects a closed non-negative integer const argument fitting in 256 bits to `u256`.
+pub fn const_arg_as_u256(_ c: ConstArg) -> u256 uses (Reflect) {
+    __reflect_const_arg_as_u256(c)
+}
+
+// ---------------------------------------------------------------------------
+// Full attribute payloads
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when attribute `a` was written with parentheses `#[a(...)]`.
+pub fn attr_has_args(_ a: Attr) -> bool uses (Reflect) {
+    __reflect_attr_has_args(a)
+}
+
+/// Returns `true` when attribute `a` was written with `= ...`.
+pub fn attr_has_value(_ a: Attr) -> bool uses (Reflect) {
+    __reflect_attr_has_value(a)
+}
+
+/// Classifies attribute `a` as `Bare`, `Value`, or `Call`.
+pub fn attr_form(_ a: Attr) -> AttrForm uses (Reflect) {
+    if attr_has_args(a) {
+        AttrForm::Call
+    } else if attr_has_value(a) {
+        AttrForm::Value
+    } else {
+        AttrForm::Bare
+    }
+}
+
+/// Returns the number of path segments in attribute `a`.
+pub fn attr_path_len(_ a: Attr) -> usize uses (Reflect) {
+    __reflect_attr_path_len(a)
+}
+
+/// Returns path segment `index` of attribute `a`.
+pub fn attr_path_segment(_ a: Attr, _ index: usize) -> Ident uses (Reflect) {
+    __reflect_attr_path_segment(a, index)
+}
+
+/// Returns the source diagnostic anchor for attribute `a`.
+pub fn attr_site(_ a: Attr) -> SourceSite uses (Reflect) {
+    __reflect_attr_site(a)
+}
+
+/// Returns the top-level value handle for `#[a = v]`.
+pub fn attr_value(_ a: Attr) -> AttrVal uses (Reflect) {
+    __reflect_attr_value(a)
+}
+
+/// Returns `true` if argument `index` of attribute `a` has a valid key path.
+pub fn attr_arg_has_key(_ a: Attr, _ index: usize) -> bool uses (Reflect) {
+    __reflect_attr_arg_has_key(a, index)
+}
+
+/// Returns the number of path segments in argument `index`'s key.
+pub fn attr_arg_key_len(_ a: Attr, _ index: usize) -> usize uses (Reflect) {
+    __reflect_attr_arg_key_len(a, index)
+}
+
+/// Returns segment `seg_index` of argument `index`'s key path.
+pub fn attr_arg_key_segment(_ a: Attr, _ index: usize, _ seg_index: usize) -> Ident uses (Reflect) {
+    __reflect_attr_arg_key_segment(a, index, seg_index)
+}
+
+/// Returns `true` if argument `index` of attribute `a` was written with `= ...`.
+pub fn attr_arg_has_value(_ a: Attr, _ index: usize) -> bool uses (Reflect) {
+    __reflect_attr_arg_has_value(a, index)
+}
+
+/// Returns the value handle for argument `index` of attribute `a`.
+pub fn attr_arg_value(_ a: Attr, _ index: usize) -> AttrVal uses (Reflect) {
+    __reflect_attr_arg_value(a, index)
+}
+
+/// Returns the source diagnostic anchor for argument `index` of attribute `a`.
+pub fn attr_arg_site(_ a: Attr, _ index: usize) -> SourceSite uses (Reflect) {
+    __reflect_attr_arg_site(a, index)
+}
+
+/// Returns the classified kind of attribute value `v`.
+pub fn attr_val_kind(_ v: AttrVal) -> AttrValueKind uses (Reflect) {
+    __reflect_attr_val_kind(v)
+}
+
+/// Projects an identifier attribute value.
+pub fn attr_val_ident(_ v: AttrVal) -> Ident uses (Reflect) {
+    __reflect_attr_val_ident(v)
+}
+
+/// Projects a boolean attribute value.
+pub fn attr_val_bool(_ v: AttrVal) -> bool uses (Reflect) {
+    __reflect_attr_val_bool(v)
+}
+
+/// Returns `true` when `v` is an integer literal fitting target `usize`.
+pub fn attr_val_fits_usize(_ v: AttrVal) -> bool uses (Reflect) {
+    __reflect_attr_val_fits_usize(v)
+}
+
+/// Projects an integer attribute value to target `usize`.
+pub fn attr_val_usize(_ v: AttrVal) -> usize uses (Reflect) {
+    __reflect_attr_val_usize(v)
+}
+
+/// Returns the decoded UTF-8 byte length of a string literal attribute value.
+pub fn attr_val_str_len(_ v: AttrVal) -> usize uses (Reflect) {
+    __reflect_attr_val_str_len(v)
+}
+
+/// Returns byte `byte_index` of a decoded string literal attribute value.
+pub fn attr_val_str_byte_at(_ v: AttrVal, _ byte_index: usize) -> u8 uses (Reflect) {
+    __reflect_attr_val_str_byte_at(v, byte_index)
+}
+
 extern {
     const fn __reflect_type_name(_ t: Type) -> Ident
     const fn __reflect_arity(_ t: Type) -> usize
@@ -567,4 +1214,76 @@ extern {
     const fn __reflect_app_arg_count(_ t: Type) -> usize
     const fn __reflect_app_arg(_ t: Type, _ index: usize) -> Type
     const fn __reflect_all_fields_visible(_ t: Type) -> bool
+    const fn __reflect_decl_of(_ t: Type) -> Decl
+    const fn __reflect_decl_eq(_ a: Decl, _ b: Decl) -> bool
+    const fn __reflect_decl_name(_ d: Decl) -> Ident
+    const fn __reflect_decl_kind(_ d: Decl) -> DeclKind
+    const fn __reflect_decl_visibility(_ d: Decl) -> DeclVisibility
+    const fn __reflect_decl_is_visible(_ d: Decl) -> bool
+    const fn __reflect_decl_path_len(_ d: Decl) -> usize
+    const fn __reflect_decl_path_segment(_ d: Decl, _ index: usize) -> Ident
+    const fn __reflect_decl_site(_ d: Decl) -> SourceSite
+    const fn __reflect_decl_type(_ d: Decl) -> Type
+    const fn __reflect_decl_open_type(_ d: Decl) -> Type
+    const fn __reflect_decl_attr_count(_ d: Decl) -> usize
+    const fn __reflect_decl_attr(_ d: Decl, _ index: usize) -> Attr
+    const fn __reflect_owner_module(_ d: Decl) -> ModuleView
+    const fn __reflect_decl_as_module(_ d: Decl) -> ModuleView
+    const fn __reflect_module_decl(_ m: ModuleView) -> Decl
+    const fn __reflect_module_entry_count(_ m: ModuleView) -> usize
+    const fn __reflect_module_entry_name(_ m: ModuleView, _ index: usize) -> Ident
+    const fn __reflect_module_entry_kind(_ m: ModuleView, _ index: usize) -> ModuleEntryKind
+    const fn __reflect_module_entry_decl(_ m: ModuleView, _ index: usize) -> Decl
+    const fn __reflect_module_entry_visibility(_ m: ModuleView, _ index: usize) -> DeclVisibility
+    const fn __reflect_module_entry_site(_ m: ModuleView, _ index: usize) -> SourceSite
+    const fn __reflect_variant_all_fields_visible(_ v: Variant) -> bool
+    const fn __reflect_field_is_named(_ f: Field) -> bool
+    const fn __reflect_array_elem(_ t: Type) -> Type
+    const fn __reflect_array_len(_ t: Type) -> usize
+    const fn __reflect_int_bit_width(_ t: Type) -> usize
+    const fn __reflect_int_is_signed(_ t: Type) -> bool
+    const fn __reflect_int_is_pointer_sized(_ t: Type) -> bool
+    const fn __reflect_type_kind(_ t: Type) -> KindView
+    const fn __reflect_kind_tag(_ k: KindView) -> KindTag
+    const fn __reflect_kind_arity(_ k: KindView) -> usize
+    const fn __reflect_kind_param(_ k: KindView) -> KindView
+    const fn __reflect_kind_result(_ k: KindView) -> KindView
+    const fn __reflect_kind_const_ty(_ k: KindView) -> Type
+    const fn __reflect_kind_eq(_ a: KindView, _ b: KindView) -> bool
+    const fn __reflect_decl_generic_param_count(_ d: Decl) -> usize
+    const fn __reflect_decl_generic_param_kind(_ d: Decl, _ index: usize) -> GenericParamKind
+    const fn __reflect_decl_generic_param_name(_ d: Decl, _ index: usize) -> Ident
+    const fn __reflect_decl_generic_param_ty(_ d: Decl, _ index: usize) -> Type
+    const fn __reflect_decl_generic_param_const_ty(_ d: Decl, _ index: usize) -> Type
+    const fn __reflect_decl_generic_param_const(_ d: Decl, _ index: usize) -> ConstArg
+    const fn __reflect_app_arg_kind(_ t: Type, _ index: usize) -> GenericParamKind
+    const fn __reflect_app_type_arg(_ t: Type, _ index: usize) -> Type
+    const fn __reflect_app_const_arg(_ t: Type, _ index: usize) -> ConstArg
+    const fn __reflect_const_arg_eq(_ a: ConstArg, _ b: ConstArg) -> bool
+    const fn __reflect_const_arg_status(_ c: ConstArg) -> ConstArgStatus
+    const fn __reflect_const_arg_ty(_ c: ConstArg) -> Type
+    const fn __reflect_const_arg_param_name(_ c: ConstArg) -> Ident
+    const fn __reflect_const_arg_as_bool(_ c: ConstArg) -> bool
+    const fn __reflect_const_arg_fits_usize(_ c: ConstArg) -> bool
+    const fn __reflect_const_arg_as_usize(_ c: ConstArg) -> usize
+    const fn __reflect_const_arg_as_u256(_ c: ConstArg) -> u256
+    const fn __reflect_attr_has_args(_ a: Attr) -> bool
+    const fn __reflect_attr_has_value(_ a: Attr) -> bool
+    const fn __reflect_attr_path_len(_ a: Attr) -> usize
+    const fn __reflect_attr_path_segment(_ a: Attr, _ index: usize) -> Ident
+    const fn __reflect_attr_site(_ a: Attr) -> SourceSite
+    const fn __reflect_attr_value(_ a: Attr) -> AttrVal
+    const fn __reflect_attr_arg_has_key(_ a: Attr, _ index: usize) -> bool
+    const fn __reflect_attr_arg_key_len(_ a: Attr, _ index: usize) -> usize
+    const fn __reflect_attr_arg_key_segment(_ a: Attr, _ index: usize, _ seg_index: usize) -> Ident
+    const fn __reflect_attr_arg_has_value(_ a: Attr, _ index: usize) -> bool
+    const fn __reflect_attr_arg_value(_ a: Attr, _ index: usize) -> AttrVal
+    const fn __reflect_attr_arg_site(_ a: Attr, _ index: usize) -> SourceSite
+    const fn __reflect_attr_val_kind(_ v: AttrVal) -> AttrValueKind
+    const fn __reflect_attr_val_ident(_ v: AttrVal) -> Ident
+    const fn __reflect_attr_val_bool(_ v: AttrVal) -> bool
+    const fn __reflect_attr_val_fits_usize(_ v: AttrVal) -> bool
+    const fn __reflect_attr_val_usize(_ v: AttrVal) -> usize
+    const fn __reflect_attr_val_str_len(_ v: AttrVal) -> usize
+    const fn __reflect_attr_val_str_byte_at(_ v: AttrVal, _ byte_index: usize) -> u8
 }

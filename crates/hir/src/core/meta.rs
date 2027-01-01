@@ -271,15 +271,22 @@ pub enum AttrOwner<'db> {
     Type(TyId<'db>),
     Field(FieldHandle<'db>),
     Variant(VariantHandle<'db>),
+    Decl(crate::hir_def::ItemKind<'db>),
 }
 
 /// A declaration selected by reflection. Handles keep the instantiated type
 /// for equality. Attribute queries and diagnostic labels use the declaration.
 #[derive(Clone, Copy)]
 pub(crate) enum ReflectedDeclaration<'db> {
+    TopMod(crate::hir_def::TopLevelMod<'db>),
+    Mod(crate::hir_def::Mod<'db>),
     Struct(crate::hir_def::Struct<'db>),
     Enum(crate::hir_def::Enum<'db>),
     Contract(crate::hir_def::Contract<'db>),
+    TypeAlias(crate::hir_def::TypeAlias<'db>),
+    Func(crate::hir_def::Func<'db>),
+    Trait(crate::hir_def::Trait<'db>),
+    Const(crate::hir_def::Const<'db>),
     Field(crate::core::semantic::FieldView<'db>),
     Variant(crate::core::semantic::VariantView<'db>),
 }
@@ -298,11 +305,37 @@ impl<'db> ReflectedDeclaration<'db> {
         }
     }
 
+    pub(crate) fn for_item(item: crate::hir_def::ItemKind<'db>) -> Option<Self> {
+        use crate::hir_def::ItemKind;
+        match item {
+            ItemKind::TopMod(m) => Some(Self::TopMod(m)),
+            ItemKind::Mod(m) => Some(Self::Mod(m)),
+            ItemKind::Struct(s) => Some(Self::Struct(s)),
+            ItemKind::Enum(e) => Some(Self::Enum(e)),
+            ItemKind::Contract(c) => Some(Self::Contract(c)),
+            ItemKind::TypeAlias(ta) => Some(Self::TypeAlias(ta)),
+            ItemKind::Func(f) => Some(Self::Func(f)),
+            ItemKind::Trait(t) => Some(Self::Trait(t)),
+            ItemKind::Const(c) => Some(Self::Const(c)),
+            ItemKind::Impl(_)
+            | ItemKind::ImplTrait(_)
+            | ItemKind::StaticAssert(_)
+            | ItemKind::Use(_)
+            | ItemKind::Body(_) => None,
+        }
+    }
+
     pub(crate) fn attrs(self, db: &'db dyn crate::HirDb) -> crate::hir_def::AttrListId<'db> {
         match self {
+            Self::TopMod(m) => m.attributes(db),
+            Self::Mod(m) => m.attributes(db),
             Self::Struct(s) => s.attributes(db),
             Self::Enum(e) => e.attributes(db),
             Self::Contract(c) => c.attributes(db),
+            Self::TypeAlias(ta) => ta.attributes(db),
+            Self::Func(f) => f.attributes(db),
+            Self::Trait(t) => t.attributes(db),
+            Self::Const(c) => c.attributes(db),
             Self::Field(f) => f.attrs(db),
             Self::Variant(v) => v.attrs(db),
         }
@@ -310,23 +343,35 @@ impl<'db> ReflectedDeclaration<'db> {
 
     pub(crate) fn span(self) -> crate::span::DynLazySpan<'db> {
         match self {
+            Self::TopMod(m) => m.span().into(),
+            Self::Mod(m) => m.span().name().into(),
             Self::Struct(s) => s.span().source().name().into(),
             Self::Enum(e) => e.span().name().into(),
             Self::Contract(c) => c.span().name().into(),
+            Self::TypeAlias(ta) => ta.span().alias().into(),
+            Self::Func(f) => f.span().name().into(),
+            Self::Trait(t) => t.span().name().into(),
+            Self::Const(c) => c.span().name().into(),
             Self::Field(f) => f.source_span().into(),
             Self::Variant(v) => v.span().name().into(),
         }
     }
 
-    pub(crate) fn attr_span(self, source_idx: usize) -> crate::span::DynLazySpan<'db> {
+    pub(crate) fn attr_span(self, source_idx: usize) -> crate::span::attr::LazyAttrSpan<'db> {
         let list = match self {
+            Self::TopMod(m) => m.span().attributes(),
+            Self::Mod(m) => m.span().attributes(),
             Self::Struct(s) => s.span().source_attributes(),
             Self::Enum(e) => e.span().attributes(),
             Self::Contract(c) => c.span().attributes(),
+            Self::TypeAlias(ta) => ta.span().attributes(),
+            Self::Func(f) => f.span().attributes(),
+            Self::Trait(t) => t.span().attributes(),
+            Self::Const(c) => c.span().attributes(),
             Self::Field(f) => f.source_span().attributes(),
             Self::Variant(v) => v.span().attributes(),
         };
-        list.attr(source_idx).into()
+        list.attr(source_idx)
     }
 }
 
@@ -916,10 +961,105 @@ pub fn sem_const_open_scopes<'db>(db: &'db dyn HirAnalysisDb, val: SemConstId<'d
     out
 }
 
-/// Opaque diagnostic anchor for a quotation or template hole origin.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+/// Target anchored by a [`SourceSiteHandle`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum SourceSiteTarget<'db> {
+    None,
+    Expr(Body<'db>, ExprId),
+    Decl(crate::hir_def::ItemKind<'db>),
+    Use(crate::hir_def::Use<'db>),
+    Attr(AttrHandle<'db>),
+    AttrArg(AttrHandle<'db>, usize),
+}
+
+/// Opaque diagnostic anchor for a quotation, template hole, declaration,
+/// module entry, or attribute origin.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct SourceSiteHandle<'db> {
-    pub site: Option<(Body<'db>, ExprId)>,
+    pub target: SourceSiteTarget<'db>,
+}
+
+impl<'db> SourceSiteHandle<'db> {
+    pub fn none() -> Self {
+        Self {
+            target: SourceSiteTarget::None,
+        }
+    }
+
+    pub fn expr(body: Body<'db>, expr: ExprId) -> Self {
+        Self {
+            target: SourceSiteTarget::Expr(body, expr),
+        }
+    }
+}
+
+/// Canonical handle to a reflected declaration item (`core::reflect::Decl`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct DeclHandle<'db> {
+    pub item: crate::hir_def::ItemKind<'db>,
+}
+
+/// Source anchor kind for an entry inside a [`ModuleViewHandle`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum ModuleEntrySite<'db> {
+    Decl(crate::hir_def::ItemKind<'db>),
+    Use(crate::hir_def::Use<'db>),
+}
+
+/// Classification of an entry inside a [`ModuleViewHandle`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum ModuleEntryKindData {
+    Definition,
+    Alias,
+    ReExport,
+}
+
+/// Single visible entry recorded in a finalized [`ModuleViewHandle`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct ModuleEntryData<'db> {
+    pub name: String,
+    pub kind: ModuleEntryKindData,
+    pub decl: DeclHandle<'db>,
+    pub vis: crate::hir_def::Visibility,
+    pub site: ModuleEntrySite<'db>,
+}
+
+/// Immutable payload for a scoped finalized module view.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct ModuleViewInner<'db> {
+    pub module: DeclHandle<'db>,
+    pub entries: Box<[ModuleEntryData<'db>]>,
+}
+
+/// Shared O(1)-cloneable handle to a scoped finalized module view (`core::reflect::ModuleView`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct ModuleViewHandle<'db>(pub Arc<ModuleViewInner<'db>>);
+
+impl<'db> std::ops::Deref for ModuleViewHandle<'db> {
+    type Target = ModuleViewInner<'db>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Compile-time view over a structural type or constructor kind (`core::reflect::KindView`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct KindViewHandle<'db> {
+    pub kind: crate::analysis::ty::ty_def::Kind<'db>,
+}
+
+/// Compile-time handle over a const generic binder or argument (`core::reflect::ConstArg`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct ConstArgHandle<'db> {
+    pub const_ty: crate::analysis::ty::const_ty::ConstTyId<'db>,
+}
+
+/// Compile-time handle over a top-level attribute value or attribute argument value (`core::reflect::AttrVal`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct AttrValHandle<'db> {
+    pub attr: AttrHandle<'db>,
+    pub arg_index: Option<usize>,
 }
 
 /// Metadata for one ordered splice hole in an authored `Code<K>` template view.
@@ -998,6 +1138,11 @@ pub enum MetaValue<'db> {
     Field(FieldHandle<'db>),
     Variant(VariantHandle<'db>),
     Attr(AttrHandle<'db>),
+    Decl(DeclHandle<'db>),
+    ModuleView(ModuleViewHandle<'db>),
+    KindView(KindViewHandle<'db>),
+    ConstArg(ConstArgHandle<'db>),
+    AttrVal(AttrValHandle<'db>),
     Ident(IdentHandle),
     Code(ItemCode<'db>),
     SourceSite(SourceSiteHandle<'db>),
@@ -1016,6 +1161,11 @@ impl<'db> MetaValue<'db> {
             Self::Field(_)
             | Self::Variant(_)
             | Self::Attr(_)
+            | Self::Decl(_)
+            | Self::ModuleView(_)
+            | Self::KindView(_)
+            | Self::ConstArg(_)
+            | Self::AttrVal(_)
             | Self::Ident(_)
             | Self::SourceSite(_) => false,
         }
@@ -1049,21 +1199,41 @@ impl<'db> MetaValue<'db> {
                 }
         }
 
+        fn attr_owner_eq<'db>(
+            db: &'db dyn HirAnalysisDb,
+            a: &AttrOwner<'db>,
+            b: &AttrOwner<'db>,
+        ) -> bool {
+            match (a, b) {
+                (AttrOwner::Type(ta), AttrOwner::Type(tb)) => {
+                    const_identity_ty(db, *ta) == const_identity_ty(db, *tb)
+                }
+                (AttrOwner::Field(fa), AttrOwner::Field(fb)) => field_eq(db, fa, fb),
+                (AttrOwner::Variant(va), AttrOwner::Variant(vb)) => variant_eq(db, va, vb),
+                (AttrOwner::Decl(da), AttrOwner::Decl(db_item)) => da == db_item,
+                _ => false,
+            }
+        }
+
         match (self, other) {
             (Self::Ident(a), Self::Ident(b)) => a.text == b.text,
             (Self::Variant(a), Self::Variant(b)) => variant_eq(db, a, b),
             (Self::Attr(a), Self::Attr(b)) => {
-                a.index == b.index
-                    && match (&a.owner, &b.owner) {
-                        (AttrOwner::Type(ta), AttrOwner::Type(tb)) => {
-                            const_identity_ty(db, *ta) == const_identity_ty(db, *tb)
-                        }
-                        (AttrOwner::Field(fa), AttrOwner::Field(fb)) => field_eq(db, fa, fb),
-                        (AttrOwner::Variant(va), AttrOwner::Variant(vb)) => variant_eq(db, va, vb),
-                        _ => false,
-                    }
+                a.index == b.index && attr_owner_eq(db, &a.owner, &b.owner)
             }
             (Self::Field(a), Self::Field(b)) => field_eq(db, a, b),
+            (Self::Decl(a), Self::Decl(b)) => a.item == b.item,
+            (Self::ModuleView(a), Self::ModuleView(b)) => a == b,
+            (Self::KindView(a), Self::KindView(b)) => a.kind == b.kind,
+            (Self::ConstArg(a), Self::ConstArg(b)) => {
+                const_identity_ty(db, TyId::const_ty(db, a.const_ty))
+                    == const_identity_ty(db, TyId::const_ty(db, b.const_ty))
+            }
+            (Self::AttrVal(a), Self::AttrVal(b)) => {
+                a.arg_index == b.arg_index
+                    && a.attr.index == b.attr.index
+                    && attr_owner_eq(db, &a.attr.owner, &b.attr.owner)
+            }
             (Self::Code(a), Self::Code(b)) => a == b,
             (Self::SourceSite(a), Self::SourceSite(b)) => a == b,
             (Self::TemplateView(a), Self::TemplateView(b)) => a == b,
@@ -2326,6 +2496,13 @@ fn freeze_hole_value<'db>(
                 .to_string()
                 .into()),
             MetaValue::Attr(_) => Err("cannot splice `Attr` handle directly into `quote`"
+                .to_string()
+                .into()),
+            MetaValue::Decl(_)
+            | MetaValue::ModuleView(_)
+            | MetaValue::KindView(_)
+            | MetaValue::ConstArg(_)
+            | MetaValue::AttrVal(_) => Err("cannot splice reflection handle directly into `quote`"
                 .to_string()
                 .into()),
             MetaValue::SourceSite(_)

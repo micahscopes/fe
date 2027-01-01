@@ -334,6 +334,7 @@ pub(crate) enum AttrTarget {
     Type,
     Field,
     Variant,
+    Decl,
 }
 
 #[derive(Clone, Copy)]
@@ -369,6 +370,76 @@ pub(crate) enum ReflectIntrinsic {
     AppArg,
     AllFieldsVisible,
     TypeName,
+    DeclOf,
+    DeclEq,
+    DeclName,
+    DeclKind,
+    DeclVisibility,
+    DeclIsVisible,
+    DeclPathLen,
+    DeclPathSegment,
+    DeclSite,
+    DeclType,
+    DeclOpenType,
+    OwnerModule,
+    DeclAsModule,
+    ModuleDecl,
+    ModuleEntryCount,
+    ModuleEntryName,
+    ModuleEntryKind,
+    ModuleEntryDecl,
+    ModuleEntryVisibility,
+    ModuleEntrySite,
+    VariantAllFieldsVisible,
+    FieldIsNamed,
+    ArrayElem,
+    ArrayLen,
+    IntBitWidth,
+    IntIsSigned,
+    IntIsPointerSized,
+    TypeKind,
+    KindTag,
+    KindArity,
+    KindParam,
+    KindResult,
+    KindConstTy,
+    KindEq,
+    DeclGenericParamCount,
+    DeclGenericParamKind,
+    DeclGenericParamName,
+    DeclGenericParamTy,
+    DeclGenericParamConstTy,
+    DeclGenericParamConst,
+    AppArgKind,
+    AppTypeArg,
+    AppConstArg,
+    ConstArgEq,
+    ConstArgStatus,
+    ConstArgTy,
+    ConstArgParamName,
+    ConstArgAsBool,
+    ConstArgFitsUsize,
+    ConstArgAsUsize,
+    ConstArgAsU256,
+    AttrHasArgs,
+    AttrHasValue,
+    AttrPathLen,
+    AttrPathSegment,
+    AttrSite,
+    AttrValue,
+    AttrArgHasKey,
+    AttrArgKeyLen,
+    AttrArgKeySegment,
+    AttrArgHasValue,
+    AttrArgValue,
+    AttrArgSite,
+    AttrValKind,
+    AttrValIdent,
+    AttrValBool,
+    AttrValFitsUsize,
+    AttrValUsize,
+    AttrValStrLen,
+    AttrValStrByteAt,
 }
 
 #[derive(Clone, Copy)]
@@ -633,6 +704,232 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         ))
     } else if lib_func_matches(db, func, "core::reflect::__reflect_type_name") {
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::TypeName))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_of") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::DeclOf))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_eq") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::DeclEq))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_name") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::DeclName))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_kind") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::DeclKind))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_visibility") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::DeclVisibility,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_is_visible") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::DeclIsVisible,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_path_len") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::DeclPathLen))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_path_segment") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::DeclPathSegment,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_site") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::DeclSite))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_type") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::DeclType))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_open_type") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::DeclOpenType))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_attr_count") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrCount(
+            AttrTarget::Decl,
+        )))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_attr") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Attr(
+            AttrTarget::Decl,
+        )))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_owner_module") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::OwnerModule))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_as_module") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::DeclAsModule))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_module_decl") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::ModuleDecl))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_module_entry_count") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::ModuleEntryCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_module_entry_name") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::ModuleEntryName,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_module_entry_kind") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::ModuleEntryKind,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_module_entry_decl") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::ModuleEntryDecl,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_module_entry_visibility") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::ModuleEntryVisibility,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_module_entry_site") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::ModuleEntrySite,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_variant_all_fields_visible",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::VariantAllFieldsVisible,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_is_named") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FieldIsNamed))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_array_elem") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::ArrayElem))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_array_len") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::ArrayLen))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_int_bit_width") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::IntBitWidth))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_int_is_signed") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::IntIsSigned))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_int_is_pointer_sized") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::IntIsPointerSized,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_type_kind") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::TypeKind))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_kind_tag") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::KindTag))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_kind_arity") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::KindArity))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_kind_param") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::KindParam))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_kind_result") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::KindResult))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_kind_const_ty") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::KindConstTy))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_kind_eq") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::KindEq))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_decl_generic_param_count",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::DeclGenericParamCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_generic_param_kind") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::DeclGenericParamKind,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_generic_param_name") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::DeclGenericParamName,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_generic_param_ty") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::DeclGenericParamTy,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_decl_generic_param_const_ty",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::DeclGenericParamConstTy,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_decl_generic_param_const",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::DeclGenericParamConst,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_app_arg_kind") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AppArgKind))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_app_type_arg") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AppTypeArg))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_app_const_arg") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AppConstArg))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_const_arg_eq") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::ConstArgEq))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_const_arg_status") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::ConstArgStatus,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_const_arg_ty") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::ConstArgTy))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_const_arg_param_name") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::ConstArgParamName,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_const_arg_as_bool") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::ConstArgAsBool,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_const_arg_fits_usize") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::ConstArgFitsUsize,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_const_arg_as_usize") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::ConstArgAsUsize,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_const_arg_as_u256") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::ConstArgAsU256,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_has_args") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrHasArgs))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_has_value") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrHasValue))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_path_len") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrPathLen))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_path_segment") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrPathSegment,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_site") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrSite))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_value") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrValue))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_arg_has_key") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrArgHasKey,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_arg_key_len") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrArgKeyLen,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_arg_key_segment") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrArgKeySegment,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_arg_has_value") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrArgHasValue,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_arg_value") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrArgValue))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_arg_site") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrArgSite))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_val_kind") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrValKind))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_val_ident") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrValIdent))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_val_bool") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrValBool))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_val_fits_usize") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrValFitsUsize,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_val_usize") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrValUsize))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_val_str_len") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrValStrLen,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_val_str_byte_at") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrValStrByteAt,
+        ))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Ident))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident_of") {
@@ -1318,10 +1615,35 @@ pub(crate) fn reflected_type_input<'db>(
     let name = name.data(db).as_str();
     let module = match name {
         "type_eq" => "reflect",
-        "kind_of" | "size_of" | "describe" | "field_type" | "field_count" | "field"
-        | "variant_count" | "variant" | "type_attr_count" | "type_attr" | "arity" | "parameter"
-        | "app_head" | "app_arg_count" | "app_arg" | "decompose_app" | "all_fields_visible"
+        "kind_of"
+        | "size_of"
+        | "describe"
+        | "field_type"
+        | "field_count"
+        | "field"
+        | "variant_count"
+        | "variant"
+        | "type_attr_count"
+        | "type_attr"
+        | "arity"
+        | "parameter"
+        | "app_head"
+        | "app_arg_count"
+        | "app_arg"
+        | "decompose_app"
+        | "all_fields_visible"
         | "type_name"
+        | "decl_of"
+        | "type_module"
+        | "type_kind"
+        | "app_arg_kind"
+        | "app_type_arg"
+        | "app_const_arg"
+        | "array_elem"
+        | "array_len"
+        | "int_bit_width"
+        | "int_is_signed"
+        | "int_is_pointer_sized"
             if index == 0 =>
         {
             "reflect"
