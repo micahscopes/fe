@@ -2942,9 +2942,6 @@ impl<'db> TyChecker<'db> {
                 self.consume_access(root_expr);
             }
         }
-        self.check_access_uses();
-        self.check_marked_bindings();
-        self.report_initializer_markers();
     }
 
     /// A closure may capture an access only of a `Copy` value, which it
@@ -4246,8 +4243,159 @@ impl<'db> TyChecker<'db> {
                     }
                 }
             }
+            scheduler::ScheduledTask::Index(pending) => {
+                exprs.push(pending.lhs);
+                if let Some(prop) = self.env.typed_expr(pending.lhs) {
+                    push_ty_keys(db, &mut self.table, &mut vars, prop.ty);
+                }
+                push_ty_keys(db, &mut self.table, &mut vars, pending.result_ty);
+                match pending.rhs_slot {
+                    env::ArgSlot::Checked { expr } => {
+                        if let Some(prop) = self.env.typed_expr(expr) {
+                            push_ty_keys(db, &mut self.table, &mut vars, prop.ty);
+                        }
+                    }
+                    env::ArgSlot::Unchecked { expr, .. } => {
+                        exprs.push(expr);
+                    }
+                }
+            }
+            scheduler::ScheduledTask::Field(pending) => {
+                exprs.push(pending.lhs);
+                if let Some(prop) = self.env.typed_expr(pending.lhs) {
+                    push_ty_keys(db, &mut self.table, &mut vars, prop.ty);
+                }
+                push_ty_keys(db, &mut self.table, &mut vars, pending.result_ty);
+            }
+            scheduler::ScheduledTask::LateMethod(pending) => {
+                exprs.push(pending.receiver);
+                if let Some(prop) = self.env.typed_expr(pending.receiver) {
+                    push_ty_keys(db, &mut self.table, &mut vars, prop.ty);
+                }
+                push_ty_keys(db, &mut self.table, &mut vars, pending.result_ty);
+            }
+            scheduler::ScheduledTask::ValueCall(pending) => {
+                exprs.push(pending.callee);
+                if let Some(prop) = self.env.typed_expr(pending.callee) {
+                    push_ty_keys(db, &mut self.table, &mut vars, prop.ty);
+                }
+                push_ty_keys(db, &mut self.table, &mut vars, pending.result_ty);
+            }
+            scheduler::ScheduledTask::Try(pending) => {
+                exprs.push(pending.inner);
+                if let Some(prop) = self.env.typed_expr(pending.inner) {
+                    push_ty_keys(db, &mut self.table, &mut vars, prop.ty);
+                }
+                push_ty_keys(db, &mut self.table, &mut vars, pending.result_ty);
+            }
+            scheduler::ScheduledTask::Binary(pending) => {
+                exprs.push(pending.lhs);
+                if let Some(prop) = self.env.typed_expr(pending.lhs) {
+                    push_ty_keys(db, &mut self.table, &mut vars, prop.ty);
+                }
+                if let Some(prop) = self.env.typed_expr(pending.rhs) {
+                    push_ty_keys(db, &mut self.table, &mut vars, prop.ty);
+                }
+                push_ty_keys(db, &mut self.table, &mut vars, pending.result_ty);
+            }
+            scheduler::ScheduledTask::Unary(pending) => {
+                exprs.push(pending.inner);
+                if let Some(prop) = self.env.typed_expr(pending.inner) {
+                    push_ty_keys(db, &mut self.table, &mut vars, prop.ty);
+                }
+                push_ty_keys(db, &mut self.table, &mut vars, pending.result_ty);
+            }
+            scheduler::ScheduledTask::Cast(pending) => {
+                exprs.push(pending.inner);
+                if let Some(prop) = self.env.typed_expr(pending.inner) {
+                    push_ty_keys(db, &mut self.table, &mut vars, prop.ty);
+                }
+                push_ty_keys(db, &mut self.table, &mut vars, pending.result_ty);
+            }
+            scheduler::ScheduledTask::MutDemand(pending) => {
+                exprs.push(pending.target);
+                if let Some(prop) = self.env.typed_expr(pending.target) {
+                    push_ty_keys(db, &mut self.table, &mut vars, prop.ty);
+                }
+                push_ty_keys(db, &mut self.table, &mut vars, pending.result_ty);
+            }
         }
         (vars, exprs, closure_watch)
+    }
+
+    fn apply_consumer_resolution(
+        &mut self,
+        id: scheduler::TaskId,
+        expr: ExprId,
+        result_ty: TyId<'db>,
+        resolved: ExprProp<'db>,
+    ) {
+        let db = self.db;
+        let final_ty = if resolved.ty.has_invalid(db) {
+            let invalid = TyId::invalid(db, InvalidCause::Other);
+            let _ = self.table.unify(result_ty, invalid);
+            self.env.reject_expr_for_lowering(expr);
+            invalid
+        } else {
+            let span: DynLazySpan<'db> = expr.span(self.env.body()).into();
+            self.equate_ty(result_ty, resolved.ty, span);
+            result_ty
+        };
+        self.env.type_expr(
+            expr,
+            ExprProp {
+                ty: final_ty,
+                ..resolved
+            },
+        );
+        self.env.scheduler.clear_producer_if_eq(expr, id);
+        self.env.wake_expr(expr);
+    }
+
+    /// Pre-Stratum-4 Option 2A barrier: refuse any consumer still parked on an
+    /// open string literal (either an associated-type projection or an
+    /// unresolved `deferred_literal_calls` entry) before literal fallback runs.
+    fn pre_stratum4_literal_barrier(&mut self) -> bool {
+        let db = self.db;
+        let body = self.env.body();
+        let candidates: Vec<(scheduler::TaskId, ExprId, TyId<'db>, ExprId, TyId<'db>)> = self
+            .env
+            .scheduler
+            .iter_tasks_with_ids()
+            .filter_map(|(id, task)| {
+                let (expr, operand_expr, result_ty) = match task {
+                    scheduler::ScheduledTask::Index(p) => (p.expr, p.lhs, p.result_ty),
+                    scheduler::ScheduledTask::Field(p) => (p.expr, p.lhs, p.result_ty),
+                    scheduler::ScheduledTask::LateMethod(p) => (p.expr, p.receiver, p.result_ty),
+                    scheduler::ScheduledTask::ValueCall(p) => (p.expr, p.callee, p.result_ty),
+                    scheduler::ScheduledTask::Try(p) => (p.expr, p.inner, p.result_ty),
+                    scheduler::ScheduledTask::Binary(p) => (p.expr, p.lhs, p.result_ty),
+                    scheduler::ScheduledTask::Unary(p) => (p.expr, p.inner, p.result_ty),
+                    scheduler::ScheduledTask::Cast(p) => (p.expr, p.inner, p.result_ty),
+                    _ => return None,
+                };
+                let prop = self.env.typed_expr(operand_expr)?;
+                Some((id, expr, prop.ty, operand_expr, result_ty))
+            })
+            .collect();
+
+        let mut refused_ids = Vec::new();
+        for (id, expr, op_ty, operand_expr, result_ty) in candidates {
+            let span: DynLazySpan<'db> = operand_expr.span(body).into();
+            if self.refuse_waiting_literal_or_deferred_call(op_ty, span) {
+                let invalid = TyId::invalid(db, InvalidCause::Other);
+                let _ = self.table.unify(result_ty, invalid);
+                self.env.type_expr(expr, ExprProp::invalid(db));
+                self.env.reject_expr_for_lowering(expr);
+                self.env.wake_expr(expr);
+                refused_ids.push(id);
+            }
+        }
+        if refused_ids.is_empty() {
+            return false;
+        }
+        self.env.scheduler.remove_ids(&refused_ids);
+        true
     }
 
     fn resolve_deferred(&mut self) {
@@ -4380,11 +4528,209 @@ impl<'db> TyChecker<'db> {
                 scheduler::ScheduledTask::Effects(pending) => {
                     let _ = self.resolve_pending_effects(&pending, true);
                 }
+                scheduler::ScheduledTask::Index(pending) => {
+                    let saved = self.enter_lexical_site(pending.site);
+                    let lhs = self
+                        .env
+                        .typed_expr(pending.lhs)
+                        .unwrap_or_else(|| ExprProp::invalid(db));
+                    let resolved = self.finish_index_expr(
+                        pending.expr,
+                        lhs,
+                        pending.lhs,
+                        pending.rhs,
+                        pending.rhs_slot,
+                    );
+                    self.leave_lexical_site(saved);
+                    self.apply_final_consumer(pending.expr, pending.result_ty, resolved);
+                }
+                scheduler::ScheduledTask::Field(pending) => {
+                    let saved = self.enter_lexical_site(pending.site);
+                    let lhs = self
+                        .env
+                        .typed_expr(pending.lhs)
+                        .unwrap_or_else(|| ExprProp::invalid(db));
+                    let resolved =
+                        self.finish_field_access(pending.expr, pending.lhs, pending.field, lhs);
+                    self.leave_lexical_site(saved);
+                    self.apply_final_consumer(pending.expr, pending.result_ty, resolved);
+                }
+                scheduler::ScheduledTask::LateMethod(pending) => {
+                    let saved = self.enter_lexical_site(pending.site);
+                    let receiver_prop = self
+                        .env
+                        .typed_expr(pending.receiver)
+                        .unwrap_or_else(|| ExprProp::invalid(db));
+                    let recv_ty = receiver_prop
+                        .ty
+                        .fold_with(db, &mut env::Prober::new(&mut self.table, scope));
+                    let resolved = if let TyData::TyVar(var) = recv_ty.base_ty(db).data(db)
+                        && !matches!(var.sort, TyVarSort::String { .. })
+                    {
+                        self.report_type_must_be_known(recv_ty, pending.receiver.span(body).into());
+                        ExprProp::invalid(db)
+                    } else if let Partial::Present(Expr::MethodCall(_, _, _, args)) =
+                        pending.expr.data(db, body)
+                    {
+                        let mut prop = receiver_prop;
+                        prop.ty = recv_ty;
+                        self.resolve_method_call_with_receiver(
+                            pending.expr,
+                            pending.receiver,
+                            pending.method_name,
+                            pending.generic_args,
+                            args,
+                            prop,
+                            pending.expected,
+                            Some(pending.arg_slots),
+                            Some(pending.result_ty),
+                        )
+                    } else {
+                        ExprProp::invalid(db)
+                    };
+                    self.leave_lexical_site(saved);
+                    if !self.env.has_pending_expr(pending.expr) {
+                        self.apply_final_consumer(pending.expr, pending.result_ty, resolved);
+                    }
+                }
+                scheduler::ScheduledTask::ValueCall(pending) => {
+                    let saved = self.enter_lexical_site(pending.site);
+                    let callee_prop = self
+                        .env
+                        .typed_expr(pending.callee)
+                        .unwrap_or_else(|| ExprProp::invalid(db));
+                    let callee_ty = callee_prop
+                        .ty
+                        .fold_with(db, &mut env::Prober::new(&mut self.table, scope));
+                    let resolved = if let TyData::TyVar(var) = callee_ty.base_ty(db).data(db)
+                        && !matches!(var.sort, TyVarSort::String { .. })
+                    {
+                        self.report_type_must_be_known(callee_ty, pending.callee.span(body).into());
+                        ExprProp::invalid(db)
+                    } else if let Partial::Present(Expr::Call(_, args)) =
+                        pending.expr.data(db, body)
+                    {
+                        let mut prop = callee_prop;
+                        prop.ty = callee_ty;
+                        self.resolve_value_call_with_callee(
+                            pending.expr,
+                            pending.callee,
+                            prop,
+                            args,
+                            Some(pending.arg_slots),
+                            Some(pending.result_ty),
+                        )
+                    } else {
+                        ExprProp::invalid(db)
+                    };
+                    self.leave_lexical_site(saved);
+                    if !self.env.has_pending_expr(pending.expr) {
+                        self.apply_final_consumer(pending.expr, pending.result_ty, resolved);
+                    }
+                }
+                scheduler::ScheduledTask::Try(pending) => {
+                    let saved = self.enter_lexical_site(pending.site);
+                    let prop = self
+                        .env
+                        .typed_expr(pending.inner)
+                        .unwrap_or_else(|| ExprProp::invalid(db));
+                    let resolved = self.finish_try_expr(pending.expr, pending.inner, prop);
+                    self.leave_lexical_site(saved);
+                    self.apply_final_consumer(pending.expr, pending.result_ty, resolved);
+                }
+                scheduler::ScheduledTask::Binary(pending) => {
+                    let saved = self.enter_lexical_site(pending.site);
+                    let lhs = self
+                        .env
+                        .typed_expr(pending.lhs)
+                        .unwrap_or_else(|| ExprProp::invalid(db));
+                    let rhs = self
+                        .env
+                        .typed_expr(pending.rhs)
+                        .unwrap_or_else(|| ExprProp::invalid(db));
+                    let resolved = self.finish_binary_expr(
+                        pending.expr,
+                        pending.lhs,
+                        pending.rhs,
+                        pending.op,
+                        lhs,
+                        rhs,
+                    );
+                    self.leave_lexical_site(saved);
+                    self.apply_final_consumer(pending.expr, pending.result_ty, resolved);
+                }
+                scheduler::ScheduledTask::Unary(pending) => {
+                    let saved = self.enter_lexical_site(pending.site);
+                    let prop = self
+                        .env
+                        .typed_expr(pending.inner)
+                        .unwrap_or_else(|| ExprProp::invalid(db));
+                    let resolved =
+                        self.finish_unary_op(pending.expr, pending.inner, pending.op, prop);
+                    self.leave_lexical_site(saved);
+                    self.apply_final_consumer(pending.expr, pending.result_ty, resolved);
+                }
+                scheduler::ScheduledTask::Cast(pending) => {
+                    let saved = self.enter_lexical_site(pending.site);
+                    let prop = self
+                        .env
+                        .typed_expr(pending.inner)
+                        .unwrap_or_else(|| ExprProp::invalid(db));
+                    let resolved = self.finish_non_literal_cast(
+                        pending.expr,
+                        pending.inner,
+                        prop.ty,
+                        pending.target_ty,
+                    );
+                    self.leave_lexical_site(saved);
+                    self.apply_final_consumer(pending.expr, pending.result_ty, resolved);
+                }
+                scheduler::ScheduledTask::MutDemand(pending) => {
+                    let saved = self.enter_lexical_site(pending.site);
+                    let resolved = match pending.kind {
+                        env::MutDemandKind::Borrow => {
+                            let prop = self
+                                .env
+                                .typed_expr(pending.target)
+                                .unwrap_or_else(|| ExprProp::invalid(db));
+                            self.finish_borrow_unary(pending.expr, pending.target, UnOp::Mut, prop)
+                        }
+                        env::MutDemandKind::Assign => self.finish_assign_mut_demand(pending.target),
+                    };
+                    self.leave_lexical_site(saved);
+                    self.apply_final_consumer(pending.expr, pending.result_ty, resolved);
+                }
             }
         }
         for equality in equalities {
             let _ = self.process_type_equality(equality);
         }
+    }
+
+    fn apply_final_consumer(
+        &mut self,
+        expr: ExprId,
+        result_ty: TyId<'db>,
+        resolved: ExprProp<'db>,
+    ) {
+        let db = self.db;
+        let final_ty = if resolved.ty.has_invalid(db) {
+            let invalid = TyId::invalid(db, InvalidCause::Other);
+            let _ = self.table.unify(result_ty, invalid);
+            self.env.reject_expr_for_lowering(expr);
+            invalid
+        } else {
+            let span: DynLazySpan<'db> = expr.span(self.env.body()).into();
+            self.equate_ty(result_ty, resolved.ty, span);
+            result_ty
+        };
+        self.env.type_expr(
+            expr,
+            ExprProp {
+                ty: final_ty,
+                ..resolved
+            },
+        );
     }
 
     /// Resolves deferred tasks using the watch-indexed stratified worklist:
@@ -4403,7 +4749,7 @@ impl<'db> TyChecker<'db> {
 
         let mut fallback = false;
         loop {
-            if closure.is_some_and(|def| !self.env.has_pending_method_in(def)) {
+            if closure.is_some_and(|def| !self.env.has_pending_work_in(def)) {
                 return;
             }
             let popped = self.env.pop_ready_in(closure);
@@ -4416,6 +4762,12 @@ impl<'db> TyChecker<'db> {
                 if !fallback {
                     // Stratum 3: simultaneous bound-driven string literal settlement.
                     if self.settle_literals_by_bounds() {
+                        self.drain_unifier_wakeups();
+                        continue;
+                    }
+                    // Pre-Stratum-4 Option 2A barrier: refuse consumers waiting
+                    // on open string literals before fallback runs.
+                    if self.pre_stratum4_literal_barrier() {
                         self.drain_unifier_wakeups();
                         continue;
                     }
@@ -4483,6 +4835,7 @@ impl<'db> TyChecker<'db> {
                                     parts,
                                 );
                                 self.leave_lexical_site(saved);
+                                self.env.scheduler.clear_producer_if_eq(pending.expr, id);
                                 self.env.wake_expr(pending.expr);
                             }
                         } else {
@@ -4507,6 +4860,399 @@ impl<'db> TyChecker<'db> {
                 scheduler::ScheduledTask::Negation(pending) => {
                     if !self.check_pending_negation(pending) {
                         parked_task = Some(scheduler::ScheduledTask::Negation(pending));
+                    }
+                }
+                scheduler::ScheduledTask::Index(pending) => {
+                    let Some(lhs) = self.env.typed_expr(pending.lhs) else {
+                        parked_task = Some(scheduler::ScheduledTask::Index(pending));
+                        self.drain_unifier_wakeups();
+                        if let Some(task) = parked_task {
+                            let (vars, exprs, closure_watch) = self.collect_task_watches(&task);
+                            self.env
+                                .scheduler
+                                .park(id, task, vars, exprs, closure_watch, false);
+                        }
+                        continue;
+                    };
+                    let lhs_ty = if fallback {
+                        let folded = lhs
+                            .ty
+                            .fold_with(db, &mut env::Prober::new(&mut self.table, scope));
+                        self.normalize_ty(folded)
+                    } else {
+                        let folded = lhs.ty.fold_with(db, &mut self.table);
+                        self.normalize_ty(folded)
+                    };
+                    if let TyData::TyVar(var) = lhs_ty.data(db)
+                        && !matches!(var.sort, TyVarSort::String { .. })
+                    {
+                        parked_task = Some(scheduler::ScheduledTask::Index(pending));
+                    } else {
+                        let mut lhs = lhs;
+                        lhs.ty = lhs_ty;
+                        let saved = self.enter_lexical_site(pending.site);
+                        let resolved = self.finish_index_expr(
+                            pending.expr,
+                            lhs,
+                            pending.lhs,
+                            pending.rhs,
+                            pending.rhs_slot,
+                        );
+                        self.leave_lexical_site(saved);
+                        self.apply_consumer_resolution(
+                            id,
+                            pending.expr,
+                            pending.result_ty,
+                            resolved,
+                        );
+                    }
+                }
+                scheduler::ScheduledTask::Field(pending) => {
+                    let Some(lhs) = self.env.typed_expr(pending.lhs) else {
+                        parked_task = Some(scheduler::ScheduledTask::Field(pending));
+                        self.drain_unifier_wakeups();
+                        if let Some(task) = parked_task {
+                            let (vars, exprs, closure_watch) = self.collect_task_watches(&task);
+                            self.env
+                                .scheduler
+                                .park(id, task, vars, exprs, closure_watch, false);
+                        }
+                        continue;
+                    };
+                    let lhs_ty = if fallback {
+                        let folded = lhs
+                            .ty
+                            .fold_with(db, &mut env::Prober::new(&mut self.table, scope));
+                        self.normalize_ty(folded)
+                    } else {
+                        let folded = lhs.ty.fold_with(db, &mut self.table);
+                        self.normalize_ty(folded)
+                    };
+                    if let TyData::TyVar(var) = lhs_ty.data(db)
+                        && !matches!(var.sort, TyVarSort::String { .. })
+                    {
+                        parked_task = Some(scheduler::ScheduledTask::Field(pending));
+                    } else {
+                        let mut lhs = lhs;
+                        lhs.ty = lhs_ty;
+                        let saved = self.enter_lexical_site(pending.site);
+                        let resolved =
+                            self.finish_field_access(pending.expr, pending.lhs, pending.field, lhs);
+                        self.leave_lexical_site(saved);
+                        self.apply_consumer_resolution(
+                            id,
+                            pending.expr,
+                            pending.result_ty,
+                            resolved,
+                        );
+                    }
+                }
+                scheduler::ScheduledTask::LateMethod(pending) => {
+                    let Some(receiver_prop) = self.env.typed_expr(pending.receiver) else {
+                        parked_task = Some(scheduler::ScheduledTask::LateMethod(pending));
+                        self.drain_unifier_wakeups();
+                        if let Some(task) = parked_task {
+                            let (vars, exprs, closure_watch) = self.collect_task_watches(&task);
+                            self.env
+                                .scheduler
+                                .park(id, task, vars, exprs, closure_watch, false);
+                        }
+                        continue;
+                    };
+                    let recv_ty = if fallback {
+                        receiver_prop
+                            .ty
+                            .fold_with(db, &mut env::Prober::new(&mut self.table, scope))
+                    } else {
+                        receiver_prop.ty.fold_with(db, &mut self.table)
+                    };
+                    if let TyData::TyVar(var) = recv_ty.base_ty(db).data(db)
+                        && !matches!(var.sort, TyVarSort::String { .. })
+                    {
+                        parked_task = Some(scheduler::ScheduledTask::LateMethod(pending));
+                    } else if let Partial::Present(Expr::MethodCall(_, _, _, args)) =
+                        pending.expr.data(db, body)
+                    {
+                        let mut prop = receiver_prop;
+                        prop.ty = recv_ty;
+                        let saved = self.enter_lexical_site(pending.site);
+                        let resolved = self.resolve_method_call_with_receiver(
+                            pending.expr,
+                            pending.receiver,
+                            pending.method_name,
+                            pending.generic_args,
+                            args,
+                            prop,
+                            pending.expected,
+                            Some(pending.arg_slots),
+                            Some(pending.result_ty),
+                        );
+                        self.leave_lexical_site(saved);
+                        if self.env.scheduler.has_pending_expr(pending.expr)
+                            && self.env.expr_producer(pending.expr) != Some(id)
+                        {
+                            // Transitioned into a `PendingMethod` task that owns
+                            // `pending.expr` and reuses `pending.result_ty`.
+                        } else {
+                            self.apply_consumer_resolution(
+                                id,
+                                pending.expr,
+                                pending.result_ty,
+                                resolved,
+                            );
+                        }
+                    }
+                }
+                scheduler::ScheduledTask::ValueCall(pending) => {
+                    let Some(callee_prop) = self.env.typed_expr(pending.callee) else {
+                        parked_task = Some(scheduler::ScheduledTask::ValueCall(pending));
+                        self.drain_unifier_wakeups();
+                        if let Some(task) = parked_task {
+                            let (vars, exprs, closure_watch) = self.collect_task_watches(&task);
+                            self.env
+                                .scheduler
+                                .park(id, task, vars, exprs, closure_watch, false);
+                        }
+                        continue;
+                    };
+                    let callee_ty = if fallback {
+                        callee_prop
+                            .ty
+                            .fold_with(db, &mut env::Prober::new(&mut self.table, scope))
+                    } else {
+                        callee_prop.ty.fold_with(db, &mut self.table)
+                    };
+                    if let TyData::TyVar(var) = callee_ty.base_ty(db).data(db)
+                        && !matches!(var.sort, TyVarSort::String { .. })
+                    {
+                        parked_task = Some(scheduler::ScheduledTask::ValueCall(pending));
+                    } else if let Partial::Present(Expr::Call(_, args)) =
+                        pending.expr.data(db, body)
+                    {
+                        let mut prop = callee_prop;
+                        prop.ty = callee_ty;
+                        let saved = self.enter_lexical_site(pending.site);
+                        let resolved = self.resolve_value_call_with_callee(
+                            pending.expr,
+                            pending.callee,
+                            prop,
+                            args,
+                            Some(pending.arg_slots),
+                            Some(pending.result_ty),
+                        );
+                        self.leave_lexical_site(saved);
+                        if self.env.scheduler.has_pending_expr(pending.expr)
+                            && self.env.expr_producer(pending.expr) != Some(id)
+                        {
+                            // Transitioned into a `PendingMethod` task.
+                        } else {
+                            self.apply_consumer_resolution(
+                                id,
+                                pending.expr,
+                                pending.result_ty,
+                                resolved,
+                            );
+                        }
+                    }
+                }
+                scheduler::ScheduledTask::Try(pending) => {
+                    let Some(prop) = self.env.typed_expr(pending.inner) else {
+                        parked_task = Some(scheduler::ScheduledTask::Try(pending));
+                        self.drain_unifier_wakeups();
+                        if let Some(task) = parked_task {
+                            let (vars, exprs, closure_watch) = self.collect_task_watches(&task);
+                            self.env
+                                .scheduler
+                                .park(id, task, vars, exprs, closure_watch, false);
+                        }
+                        continue;
+                    };
+                    let inner_ty = if fallback {
+                        let folded = prop
+                            .ty
+                            .fold_with(db, &mut env::Prober::new(&mut self.table, scope));
+                        self.normalize_ty(folded)
+                    } else {
+                        let folded = prop.ty.fold_with(db, &mut self.table);
+                        self.normalize_ty(folded)
+                    };
+                    if matches!(inner_ty.data(db), TyData::TyVar(_)) {
+                        parked_task = Some(scheduler::ScheduledTask::Try(pending));
+                    } else {
+                        let mut prop = prop;
+                        prop.ty = inner_ty;
+                        let saved = self.enter_lexical_site(pending.site);
+                        let resolved = self.finish_try_expr(pending.expr, pending.inner, prop);
+                        self.leave_lexical_site(saved);
+                        self.apply_consumer_resolution(
+                            id,
+                            pending.expr,
+                            pending.result_ty,
+                            resolved,
+                        );
+                    }
+                }
+                scheduler::ScheduledTask::Binary(pending) => {
+                    let Some(lhs) = self.env.typed_expr(pending.lhs) else {
+                        parked_task = Some(scheduler::ScheduledTask::Binary(pending));
+                        self.drain_unifier_wakeups();
+                        if let Some(task) = parked_task {
+                            let (vars, exprs, closure_watch) = self.collect_task_watches(&task);
+                            self.env
+                                .scheduler
+                                .park(id, task, vars, exprs, closure_watch, false);
+                        }
+                        continue;
+                    };
+                    let lhs_ty = if fallback {
+                        let folded = lhs
+                            .ty
+                            .fold_with(db, &mut env::Prober::new(&mut self.table, scope));
+                        self.normalize_ty(folded)
+                    } else {
+                        let folded = lhs.ty.fold_with(db, &mut self.table);
+                        self.normalize_ty(folded)
+                    };
+                    if let TyData::TyVar(var) = lhs_ty.base_ty(db).data(db)
+                        && !matches!(var.sort, TyVarSort::String { .. } | TyVarSort::Integral)
+                    {
+                        parked_task = Some(scheduler::ScheduledTask::Binary(pending));
+                    } else {
+                        let mut lhs = lhs;
+                        lhs.ty = lhs_ty;
+                        let rhs = self
+                            .env
+                            .typed_expr(pending.rhs)
+                            .unwrap_or_else(|| ExprProp::invalid(db));
+                        let saved = self.enter_lexical_site(pending.site);
+                        let resolved = self.finish_binary_expr(
+                            pending.expr,
+                            pending.lhs,
+                            pending.rhs,
+                            pending.op,
+                            lhs,
+                            rhs,
+                        );
+                        self.leave_lexical_site(saved);
+                        self.apply_consumer_resolution(
+                            id,
+                            pending.expr,
+                            pending.result_ty,
+                            resolved,
+                        );
+                    }
+                }
+                scheduler::ScheduledTask::Unary(pending) => {
+                    let Some(prop) = self.env.typed_expr(pending.inner) else {
+                        parked_task = Some(scheduler::ScheduledTask::Unary(pending));
+                        self.drain_unifier_wakeups();
+                        if let Some(task) = parked_task {
+                            let (vars, exprs, closure_watch) = self.collect_task_watches(&task);
+                            self.env
+                                .scheduler
+                                .park(id, task, vars, exprs, closure_watch, false);
+                        }
+                        continue;
+                    };
+                    let inner_ty = if fallback {
+                        let folded = prop
+                            .ty
+                            .fold_with(db, &mut env::Prober::new(&mut self.table, scope));
+                        self.normalize_ty(folded)
+                    } else {
+                        let folded = prop.ty.fold_with(db, &mut self.table);
+                        self.normalize_ty(folded)
+                    };
+                    if let TyData::TyVar(var) = inner_ty.base_ty(db).data(db)
+                        && !matches!(var.sort, TyVarSort::String { .. } | TyVarSort::Integral)
+                    {
+                        parked_task = Some(scheduler::ScheduledTask::Unary(pending));
+                    } else {
+                        let mut prop = prop;
+                        prop.ty = inner_ty;
+                        let saved = self.enter_lexical_site(pending.site);
+                        let resolved =
+                            self.finish_unary_op(pending.expr, pending.inner, pending.op, prop);
+                        self.leave_lexical_site(saved);
+                        self.apply_consumer_resolution(
+                            id,
+                            pending.expr,
+                            pending.result_ty,
+                            resolved,
+                        );
+                    }
+                }
+                scheduler::ScheduledTask::Cast(pending) => {
+                    let Some(prop) = self.env.typed_expr(pending.inner) else {
+                        parked_task = Some(scheduler::ScheduledTask::Cast(pending));
+                        self.drain_unifier_wakeups();
+                        if let Some(task) = parked_task {
+                            let (vars, exprs, closure_watch) = self.collect_task_watches(&task);
+                            self.env
+                                .scheduler
+                                .park(id, task, vars, exprs, closure_watch, false);
+                        }
+                        continue;
+                    };
+                    let from_ty = if fallback {
+                        let folded = prop
+                            .ty
+                            .fold_with(db, &mut env::Prober::new(&mut self.table, scope));
+                        self.normalize_ty(folded)
+                    } else {
+                        let folded = prop.ty.fold_with(db, &mut self.table);
+                        self.normalize_ty(folded)
+                    };
+                    if from_ty.base_ty(db).is_ty_var(db) {
+                        parked_task = Some(scheduler::ScheduledTask::Cast(pending));
+                    } else {
+                        let saved = self.enter_lexical_site(pending.site);
+                        let resolved = self.finish_non_literal_cast(
+                            pending.expr,
+                            pending.inner,
+                            from_ty,
+                            pending.target_ty,
+                        );
+                        self.leave_lexical_site(saved);
+                        self.apply_consumer_resolution(
+                            id,
+                            pending.expr,
+                            pending.result_ty,
+                            resolved,
+                        );
+                    }
+                }
+                scheduler::ScheduledTask::MutDemand(pending) => {
+                    if self.env.has_pending_expr(pending.target)
+                        && self.env.expr_producer(pending.target) != Some(id)
+                    {
+                        parked_task = Some(scheduler::ScheduledTask::MutDemand(pending));
+                    } else {
+                        let saved = self.enter_lexical_site(pending.site);
+                        let resolved = match pending.kind {
+                            env::MutDemandKind::Borrow => {
+                                let prop = self
+                                    .env
+                                    .typed_expr(pending.target)
+                                    .unwrap_or_else(|| ExprProp::invalid(db));
+                                self.finish_borrow_unary(
+                                    pending.expr,
+                                    pending.target,
+                                    UnOp::Mut,
+                                    prop,
+                                )
+                            }
+                            env::MutDemandKind::Assign => {
+                                self.finish_assign_mut_demand(pending.target)
+                            }
+                        };
+                        self.leave_lexical_site(saved);
+                        self.apply_consumer_resolution(
+                            id,
+                            pending.expr,
+                            pending.result_ty,
+                            resolved,
+                        );
                     }
                 }
             }
@@ -10201,6 +10947,9 @@ impl<'db> TyCheckerFinalizer<'db> {
         let assumptions = checker.env.assumptions();
         checker.resolve_deferred();
         checker.check_access_captures();
+        checker.check_access_uses();
+        checker.check_marked_bindings();
+        checker.report_initializer_markers();
         for (_, _, diag) in std::mem::take(&mut checker.missing_effects) {
             checker.push_diag(diag);
         }
@@ -12410,5 +13159,726 @@ fn exercise() -> u256 {
         assert_eq!(tc.env.scope(), mod_scope);
         tc.leave_lexical_site(saved);
         assert_eq!(tc.env.scope(), orig_scope);
+    }
+}
+
+#[cfg(test)]
+mod slice4_tests {
+    use std::fmt::Write;
+
+    use camino::Utf8PathBuf;
+
+    use crate::{
+        analysis::{
+            initialize_analysis_pass,
+            semantic::{
+                SemanticAccessAnalysisPass, collect_blocked_semantic_bodies,
+                identity_semantic_instance_key,
+            },
+        },
+        span::LazySpan,
+        test_db::{HirAnalysisTestDb, find_func, format_diagnostics},
+    };
+
+    use super::{
+        BodyOwner, SmirLoweringIssue,
+        scheduler::{ScheduleOrder, with_schedule_order},
+    };
+
+    fn check_clean(case: &str, source: &str) {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(Utf8PathBuf::from(format!("{case}.fe")), source);
+        let (module, _) = db.top_mod(file);
+        let mut passes = initialize_analysis_pass();
+        passes.add_module_pass("SemanticAccess", Box::new(SemanticAccessAnalysisPass));
+        let diags = passes.run_on_module(&db, module);
+        let text = format_diagnostics(&db, &diags);
+        let blocked = collect_blocked_semantic_bodies(&db, module);
+        assert!(
+            !text.contains("error[") && blocked.is_empty(),
+            "{case}: unexpected diagnostics or blocked bodies (blocked={}):\n{text}",
+            blocked.len()
+        );
+    }
+
+    fn check_clean_type_only(case: &str, source: &str) {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(Utf8PathBuf::from(format!("{case}.fe")), source);
+        let (module, _) = db.top_mod(file);
+        let mut passes = initialize_analysis_pass();
+        let diags = passes.run_on_module(&db, module);
+        let text = format_diagnostics(&db, &diags);
+        assert!(
+            !text.contains("error["),
+            "{case}: unexpected type-check diagnostics:\n{text}"
+        );
+    }
+
+    fn run_diags(case: &str, source: &str) -> String {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(Utf8PathBuf::from(format!("{case}.fe")), source);
+        let (module, _) = db.top_mod(file);
+        let mut passes = initialize_analysis_pass();
+        passes.add_module_pass("SemanticAccess", Box::new(SemanticAccessAnalysisPass));
+        let diags = passes.run_on_module(&db, module);
+        format_diagnostics(&db, &diags)
+    }
+
+    fn replay_compare9_source(kind: &str, n: usize) -> String {
+        let mut source = String::from(
+            r#"
+struct W<T> { v: T }
+trait Inspect {
+    type Out
+    fn get(self) -> Self::Out
+}
+impl Inspect for W<u8> {
+    type Out = [u8; 1]
+    fn get(self) -> [u8; 1] { [1] }
+}
+impl Inspect for W<u256> {
+    type Out = u16
+    fn get(self) -> u16 { 2 }
+}
+fn same<T>(_ x: T, _ y: T) {}
+fn exercise() -> u8 {
+"#,
+        );
+        for i in 0..n {
+            let annotation = if kind == "early" { ": u8" } else { "" };
+            writeln!(
+                source,
+                "    let n{i}{annotation} = 5\n    let a{i} = W {{ v: n{i} }}.get()\n    let r{i} = a{i}[0]"
+            )
+            .unwrap();
+        }
+        for i in (1..n).rev() {
+            if kind == "chain" {
+                writeln!(source, "    same(n{i}, r{})", i - 1).unwrap();
+            } else {
+                writeln!(source, "    let chosen{i}: u8 = n{i}").unwrap();
+            }
+        }
+        writeln!(source, "    let chosen0: u8 = n0\n    r{}\n}}", n - 1).unwrap();
+        source
+    }
+
+    #[test]
+    fn replay_compare9_chain_single_pass() {
+        let mut db = HirAnalysisTestDb::default();
+        let mut bad = Vec::new();
+        for n in [1, 4, 8, 16, 32, 64] {
+            for kind in ["early", "parallel", "chain"] {
+                let source = replay_compare9_source(kind, n);
+                let file =
+                    db.new_stand_alone(Utf8PathBuf::from(format!("replay_{kind}_{n}.fe")), &source);
+                let (module, _) = db.top_mod(file);
+                let mut passes = initialize_analysis_pass();
+                passes.add_module_pass("SemanticAccess", Box::new(SemanticAccessAnalysisPass));
+                let diags = passes.run_on_module(&db, module);
+                let blocked = collect_blocked_semantic_bodies(&db, module);
+                let text = format_diagnostics(&db, &diags);
+                if !text.is_empty() || !blocked.is_empty() {
+                    if bad.len() < 2 {
+                        eprintln!("REPLAY FAIL {kind} n={n} blocked={}\n{text}", blocked.len());
+                    }
+                    bad.push((kind, n));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "replay-compare9 failures: {bad:?}");
+    }
+
+    #[test]
+    fn late_receiver_traces_1_to_3() {
+        // Straight-line uninitialized `var r; ...; r = ...` is type-check clean
+        // (SemanticAccess rightly emits 16-0002 for reading uninitialized `r`).
+        check_clean_type_only(
+            "slice4_late_inspect",
+            r#"
+struct Inspector {}
+impl Inspector {
+    fn inspect(self, _ x: u256) -> u256 { x }
+}
+fn word() -> u256 { 7 }
+fn exercise() -> u256 {
+    var r
+    let n = r.inspect(word())
+    r = Inspector {}
+    n
+}
+"#,
+        );
+        let uninit_inspect = run_diags(
+            "slice4_late_inspect_access",
+            r#"
+struct Inspector {}
+impl Inspector {
+    fn inspect(self, _ x: u256) -> u256 { x }
+}
+fn word() -> u256 { 7 }
+fn exercise() -> u256 {
+    var r
+    let n = r.inspect(word())
+    r = Inspector {}
+    n
+}
+"#,
+        );
+        assert!(
+            uninit_inspect.contains("error[16-0002]") && !uninit_inspect.contains("error[8-"),
+            "expected only definite-init 16-0002 on uninitialized var r, got:\n{uninit_inspect}"
+        );
+
+        // Definitely-initialized deferred-call receivers pass both type checking
+        // and SemanticAccess with 0 diagnostics and 0 blocked bodies.
+        check_clean(
+            "slice4_late_init_inspect",
+            r#"
+struct Inspector {}
+impl Inspector {
+    fn inspect(self, _ x: u256) -> u256 { x }
+}
+struct Boxed<T> { v: T }
+trait Get {
+    type Out
+    fn get(self) -> Self::Out
+}
+impl Get for Boxed<u8> {
+    type Out = Inspector
+    fn get(self) -> Inspector { Inspector {} }
+}
+impl Get for Boxed<u256> {
+    type Out = u16
+    fn get(self) -> u16 { 0 }
+}
+fn word() -> u256 { 7 }
+fn exercise() -> u256 {
+    let k = 5
+    let r = Boxed { v: k }.get()
+    let n = r.inspect(word())
+    let _: u8 = k
+    n
+}
+"#,
+        );
+
+        check_clean_type_only(
+            "slice4_late_apply",
+            r#"
+struct Item { id: u256 }
+struct Runner {}
+impl Runner {
+    fn apply<F: Fn(Item) -> u256>(self, _ f: F) -> u256 uses F::E {
+        f(Item { id: 3 })
+    }
+}
+fn exercise() -> u256 {
+    var r
+    let n = r.apply(|item| item.id)
+    r = Runner {}
+    n
+}
+"#,
+        );
+
+        check_clean(
+            "slice4_late_init_apply",
+            r#"
+struct Item { id: u256 }
+struct Runner {}
+impl Runner {
+    fn apply<F: Fn(Item) -> u256>(self, _ f: F) -> u256 uses F::E {
+        f(Item { id: 3 })
+    }
+}
+struct Boxed<T> { v: T }
+trait Get {
+    type Out
+    fn get(self) -> Self::Out
+}
+impl Get for Boxed<u8> {
+    type Out = Runner
+    fn get(self) -> Runner { Runner {} }
+}
+impl Get for Boxed<u256> {
+    type Out = u16
+    fn get(self) -> u16 { 0 }
+}
+fn exercise() -> u256 {
+    let k = 5
+    let r = Boxed { v: k }.get()
+    let n = r.apply(|item| item.id)
+    let _: u8 = k
+    n
+}
+"#,
+        );
+
+        for (case, call_site, expected_label, source) in [
+            (
+                "slice4_late_ref_local_bump",
+                "r.bump()",
+                "`r` does not provide mutable access",
+                r#"
+struct Counter { n: u256 }
+impl Counter {
+    fn bump(mut self) { self.n += 1 }
+}
+fn exercise() {
+    var x
+    let r = ref x
+    r.bump()
+    x = Counter { n: 0 }
+}
+"#,
+            ),
+            (
+                "slice4_late_ref_block_bump",
+                "{ ref x }.bump()",
+                "`x` does not provide mutable access",
+                r#"
+struct Counter { n: u256 }
+impl Counter {
+    fn bump(mut self) { self.n += 1 }
+}
+fn exercise() {
+    var x
+    { ref x }.bump()
+    x = Counter { n: 0 }
+}
+"#,
+            ),
+        ] {
+            let mut db = HirAnalysisTestDb::default();
+            let file = db.new_stand_alone(Utf8PathBuf::from(format!("{case}.fe")), source);
+            let (module, _) = db.top_mod(file);
+            let mut passes = initialize_analysis_pass();
+            passes.add_module_pass("SemanticAccess", Box::new(SemanticAccessAnalysisPass));
+            let diags = passes.run_on_module(&db, module);
+            let text = format_diagnostics(&db, &diags);
+            assert!(
+                text.contains("error[8-0066]") && text.contains(expected_label),
+                "{case}: expected error[8-0066] with {expected_label}, got:\n{text}"
+            );
+            assert!(
+                !text.contains("error[16-0004]"),
+                "{case}: unexpected 16-0004:\n{text}"
+            );
+            assert!(
+                !text.contains("unused"),
+                "{case}: unexpected unused-access diagnostic:\n{text}"
+            );
+            let func = find_func(&db, module, "exercise");
+            let key = identity_semantic_instance_key(&db, BodyOwner::Func(func, None));
+            let typed = key.typed_body(&db);
+            let body = typed.body().expect("body");
+            let start = source.find(call_site).expect("call_site");
+            let range = start..start + call_site.len();
+            let expr = body
+                .exprs(&db)
+                .keys()
+                .find(|e| {
+                    e.span(body)
+                        .resolve(&db)
+                        .is_some_and(|span| std::ops::Range::<usize>::from(span.range) == range)
+                })
+                .expect("call expr");
+            assert!(
+                typed.semantic_expr_lowering(expr).is_none(),
+                "{case}: rejected late bump must have no lowering plan"
+            );
+            let blocked = collect_blocked_semantic_bodies(&db, module);
+            assert!(
+                blocked.iter().any(|b| {
+                    b.instance.key(&db) == key
+                        && b.causes
+                            .iter()
+                            .any(|c| matches!(*c, SmirLoweringIssue::InvalidExpr(id) if id == expr))
+                }),
+                "{case}: expected InvalidExpr for rejected late bump"
+            );
+        }
+
+        // Mutable controls: type-check clean for uninitialized `var x`, and
+        // fully clean (including SemanticAccess) for initialized deferred receiver.
+        check_clean_type_only(
+            "slice4_late_mut_local_bump",
+            r#"
+struct Counter { n: u256 }
+impl Counter {
+    fn bump(mut self) { self.n += 1 }
+}
+fn exercise() {
+    var x
+    x.bump()
+    x = Counter { n: 0 }
+}
+"#,
+        );
+        check_clean_type_only(
+            "slice4_late_mut_block_bump",
+            r#"
+struct Counter { n: u256 }
+impl Counter {
+    fn bump(mut self) { self.n += 1 }
+}
+fn exercise() {
+    var x
+    { mut x }.bump()
+    x = Counter { n: 0 }
+}
+"#,
+        );
+        check_clean(
+            "slice4_late_init_mut_bump",
+            r#"
+struct Counter { n: u256 }
+impl Counter {
+    fn bump(mut self) { self.n += 1 }
+}
+struct Boxed<T> { v: T }
+trait Get {
+    type Out
+    fn get(self) -> Self::Out
+}
+impl Get for Boxed<u8> {
+    type Out = Counter
+    fn get(self) -> Counter { Counter { n: 0 } }
+}
+impl Get for Boxed<u256> {
+    type Out = u16
+    fn get(self) -> u16 { 0 }
+}
+fn exercise() {
+    let k = 5
+    var x = Boxed { v: k }.get()
+    x.bump()
+    { mut x }.bump()
+    let _: u8 = k
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn review9_p1_3_concrete_never_in_deferred_try() {
+        check_clean(
+            "slice4_review9_p1_3",
+            r#"
+struct W<T> { v: T }
+trait Get {
+    type Out
+    fn get(self) -> Self::Out
+}
+impl Get for W<u8> {
+    type Out = Result<!, u256>
+    fn get(self) -> Result<!, u256> { Result::Ok(2) }
+}
+impl Get for W<u256> {
+    type Out = u16
+    fn get(self) -> u16 { 1 }
+}
+fn exercise() -> Result<u8, u256> {
+    let n = 5
+    let a = W { v: n }.get()
+    let value = a?
+    let selected: u8 = n
+    let _ = selected
+    Result::Ok(value)
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn late_field_binary_unary_cast() {
+        check_clean(
+            "slice4_late_field_binary_unary",
+            r#"
+use core::abi::DynString
+struct Pair { field: u256 }
+struct Boxed<T> { v: T }
+trait TyMap { type Out }
+impl TyMap for u256 { type Out = bool }
+impl TyMap for u8 { type Out = u256 }
+trait Direct {
+    fn pick(self, _ x: u256) -> u256
+}
+trait Mapped<T: TyMap> {
+    fn pick(self, _ x: T::Out) -> u256
+}
+impl Direct for Boxed<u256> { fn pick(self, _ x: u256) -> u256 { 1 } }
+impl Direct for Boxed<u16> { fn pick(self, _ x: u256) -> u256 { 3 } }
+impl<T: TyMap> Mapped<T> for Boxed<T> { fn pick(self, _ x: T::Out) -> u256 { 2 } }
+
+struct FlagCarrier {}
+impl FlagCarrier {
+    fn flag(self) -> bool { false }
+}
+
+trait LatePair {
+    type Out
+    fn get_pair(self) -> Self::Out
+}
+impl LatePair for Boxed<u8> {
+    type Out = Pair
+    fn get_pair(self) -> Pair { Pair { field: 4 } }
+}
+impl LatePair for Boxed<u16> {
+    type Out = u16
+    fn get_pair(self) -> u16 { 0 }
+}
+trait LateFlag {
+    type Out
+    fn get_flag(self) -> Self::Out
+}
+impl LateFlag for Boxed<u8> {
+    type Out = FlagCarrier
+    fn get_flag(self) -> FlagCarrier { FlagCarrier {} }
+}
+impl LateFlag for Boxed<u16> {
+    type Out = u16
+    fn get_flag(self) -> u16 { 0 }
+}
+
+trait R1 { fn rv(self) -> u8 }
+trait R2 { fn rv(self) -> u16 }
+impl<const N: usize> R1 for String<N> { fn rv(self) -> u8 { 1 } }
+impl R2 for DynString { fn rv(self) -> u16 { 2 } }
+
+fn exercise() -> u256 {
+    let np = 5
+    let p = Boxed { v: np }.get_pair()
+    let fv = p.field
+    let _: u8 = np
+
+    let t = 5
+    let arg: u256 = 9
+    let r = Boxed { v: t }.pick(arg)
+    let y: u256 = t
+    let sum = r + y
+
+    let nf = 5
+    let fc = Boxed { v: nf }.get_flag()
+    let negated = !fc.flag()
+    let _: u8 = nf
+    let _ = negated
+
+    let s = "ab"
+    let a = s.rv()
+    let b = a as u256
+    let _: DynString = s
+
+    fv + sum + b
+}
+"#,
+        );
+
+        let refused = run_diags(
+            "slice4_option2a_refused",
+            r#"
+use core::abi::DynString
+trait R1 { fn rv(self) -> u8 }
+trait R2 { fn rv(self) -> u16 }
+impl<const N: usize> R1 for String<N> { fn rv(self) -> u8 { 1 } }
+impl R2 for DynString { fn rv(self) -> u16 { 2 } }
+fn exercise() -> u256 {
+    "ab".rv() as u256
+}
+"#,
+        );
+        assert!(
+            refused.contains("error[8-0014]"),
+            "expected pre-fallback error[8-0014], got:\n{refused}"
+        );
+    }
+
+    #[test]
+    fn deferred_string_literal_access_args_succeed() {
+        check_clean(
+            "slice4_string_literal_access_args",
+            r#"
+use core::abi::DynString
+trait R1 {
+    fn rr(self, _ x: ref u8) -> u8
+}
+trait R2 {
+    fn rr(self, _ x: ref u8) -> u8
+}
+impl<const N: usize> R1 for String<N> {
+    fn rr(self, _ x: ref u8) -> u8 {
+        x + 1
+    }
+}
+impl R2 for DynString {
+    fn rr(self, _ x: ref u8) -> u8 {
+        x + 100
+    }
+}
+trait B1 {
+    fn bm(self, _ c: mut u8)
+}
+trait B2 {
+    fn bm(self, _ c: mut u8)
+}
+impl<const N: usize> B1 for String<N> {
+    fn bm(self, _ c: mut u8) {
+        c += 1
+    }
+}
+impl B2 for DynString {
+    fn bm(self, _ c: mut u8) {
+        c += 100
+    }
+}
+fn ref_argument() -> u8 {
+    let v: u8 = 5
+    "ab".rr(ref v)
+}
+fn mut_argument() -> u8 {
+    var c: u8 = 0
+    "ab".bm(mut c)
+    c
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn slice4_confluence_under_four_schedules() {
+        let mut source = replay_compare9_source("chain", 8);
+        source.push_str(
+            r#"
+struct Inspector {}
+impl Inspector {
+    fn inspect(self, _ x: u256) -> u256 { x }
+}
+struct Pair { field: u256 }
+struct W2<T> { v: T }
+trait Get2 {
+    type Out
+    fn get2(self) -> Self::Out
+}
+impl Get2 for W2<u8> {
+    type Out = Result<!, u256>
+    fn get2(self) -> Result<!, u256> { Result::Ok(2) }
+}
+impl Get2 for W2<u256> {
+    type Out = u16
+    fn get2(self) -> u16 { 1 }
+}
+trait LateIns {
+    type Out
+    fn get_ins(self) -> Self::Out
+}
+impl LateIns for W2<u8> {
+    type Out = Inspector
+    fn get_ins(self) -> Inspector { Inspector {} }
+}
+impl LateIns for W2<u256> {
+    type Out = u16
+    fn get_ins(self) -> u16 { 0 }
+}
+trait LatePair2 {
+    type Out
+    fn get_pair2(self) -> Self::Out
+}
+impl LatePair2 for W2<u8> {
+    type Out = Pair
+    fn get_pair2(self) -> Pair { Pair { field: 4 } }
+}
+impl LatePair2 for W2<u256> {
+    type Out = u16
+    fn get_pair2(self) -> u16 { 0 }
+}
+fn extra() -> Result<u8, u256> {
+    let k1 = 5
+    let r = W2 { v: k1 }.get_ins()
+    let a = r.inspect(3)
+    let _: u8 = k1
+    let k2 = 5
+    let p = W2 { v: k2 }.get_pair2()
+    let f = p.field
+    let _: u8 = k2
+    let n = 5
+    let g = W2 { v: n }.get2()
+    let v = g?
+    let selected: u8 = n
+    let _ = selected
+    let _ = a + f
+    Result::Ok(v)
+}
+"#,
+        );
+        let run_order = |order: ScheduleOrder| {
+            with_schedule_order(order, || {
+                use cranelift_entity::EntityRef;
+                let mut db = HirAnalysisTestDb::default();
+                let file = db.new_stand_alone(Utf8PathBuf::from("slice4_confluence.fe"), &source);
+                let (module, _) = db.top_mod(file);
+                let mut passes = initialize_analysis_pass();
+                passes.add_module_pass("SemanticAccess", Box::new(SemanticAccessAnalysisPass));
+                let diags = passes.run_on_module(&db, module);
+                let mut diag_lines: Vec<String> = format_diagnostics(&db, &diags)
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+                diag_lines.sort();
+                let mut snapshots = Vec::new();
+                for name in ["exercise", "extra"] {
+                    let func = find_func(&db, module, name);
+                    let key = identity_semantic_instance_key(&db, BodyOwner::Func(func, None));
+                    let typed = key.typed_body(&db);
+                    let body = typed.body().expect("body");
+                    let expr_tys: Vec<(usize, String)> = body
+                        .exprs(&db)
+                        .keys()
+                        .map(|e| {
+                            (
+                                e.index(),
+                                typed.expr_ty(&db, e).pretty_print(&db).to_owned(),
+                            )
+                        })
+                        .collect();
+                    let callables: Vec<(usize, String)> = body
+                        .exprs(&db)
+                        .keys()
+                        .filter_map(|e| {
+                            let c = typed.callable_expr(e)?;
+                            Some((
+                                e.index(),
+                                format!(
+                                    "{:?}|{:?}|{:?}",
+                                    c.callable_def,
+                                    c.trait_inst.map(|i| i.pretty_print(&db, false)),
+                                    c.generic_args()
+                                        .iter()
+                                        .map(|ty| ty.pretty_print(&db))
+                                        .collect::<Vec<_>>()
+                                ),
+                            ))
+                        })
+                        .collect();
+                    snapshots.push((name, expr_tys, callables));
+                }
+                (diag_lines, snapshots)
+            })
+        };
+
+        let baseline = run_order(ScheduleOrder::Fifo);
+        assert!(
+            baseline.0.is_empty(),
+            "expected clean slice4 confluence fixture, got:\n{}",
+            baseline.0.join("\n")
+        );
+        for order in [
+            ScheduleOrder::Lifo,
+            ScheduleOrder::Reverse,
+            ScheduleOrder::Shuffle(7),
+        ] {
+            let result = run_order(order);
+            assert_eq!(result, baseline, "confluence mismatch under {order:?}");
+        }
     }
 }

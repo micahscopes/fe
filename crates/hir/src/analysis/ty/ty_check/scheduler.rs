@@ -4,7 +4,9 @@ use rustc_hash::FxHashMap;
 use smallvec1::SmallVec;
 
 use super::env::{
-    PendingEffects, PendingMethod, PendingNegation, SiteId, TraitObligation, TypeEquality,
+    PendingBinary, PendingCast, PendingEffects, PendingField, PendingIndex, PendingLateMethod,
+    PendingMethod, PendingMutDemand, PendingNegation, PendingTry, PendingUnary, PendingValueCall,
+    SiteId, TraitObligation, TypeEquality,
 };
 use crate::analysis::ty::{trait_def::TraitInstId, ty_def::ClosureDef, unify::InferenceKey};
 use crate::hir_def::ExprId;
@@ -46,9 +48,7 @@ pub(super) fn with_schedule_order<R>(order: ScheduleOrder, f: impl FnOnce() -> R
     f()
 }
 
-/// Deferred work item stored inside [`WorklistScheduler`]. Extensible for
-/// Slice 4 expression-consumer tasks (`Index`, `Field`, `Try`, `Binary`,
-/// `Unary`, `Cast`, `LateReceiver`) without altering scheduler plumbing.
+/// Deferred work item stored inside [`WorklistScheduler`].
 #[derive(Debug, Clone)]
 pub(super) enum ScheduledTask<'db> {
     Obligation(TraitObligation<'db>),
@@ -56,6 +56,52 @@ pub(super) enum ScheduledTask<'db> {
     Effects(PendingEffects),
     Negation(PendingNegation),
     TypeEquality(TypeEquality<'db>),
+    Index(PendingIndex<'db>),
+    Field(PendingField<'db>),
+    LateMethod(PendingLateMethod<'db>),
+    ValueCall(PendingValueCall<'db>),
+    Try(PendingTry<'db>),
+    Binary(PendingBinary<'db>),
+    Unary(PendingUnary<'db>),
+    Cast(PendingCast<'db>),
+    MutDemand(PendingMutDemand<'db>),
+}
+
+impl<'db> ScheduledTask<'db> {
+    pub(super) fn expr_id(&self) -> Option<ExprId> {
+        match self {
+            Self::Method(p) => Some(p.expr),
+            Self::Index(p) => Some(p.expr),
+            Self::Field(p) => Some(p.expr),
+            Self::LateMethod(p) => Some(p.expr),
+            Self::ValueCall(p) => Some(p.expr),
+            Self::Try(p) => Some(p.expr),
+            Self::Binary(p) => Some(p.expr),
+            Self::Unary(p) => Some(p.expr),
+            Self::Cast(p) => Some(p.expr),
+            Self::MutDemand(p) => Some(p.expr),
+            Self::Obligation(_) | Self::Effects(_) | Self::Negation(_) | Self::TypeEquality(_) => {
+                None
+            }
+        }
+    }
+
+    pub(super) fn site(&self) -> Option<SiteId> {
+        match self {
+            Self::Method(p) => Some(p.site),
+            Self::Effects(p) => Some(p.site),
+            Self::Index(p) => Some(p.site),
+            Self::Field(p) => Some(p.site),
+            Self::LateMethod(p) => Some(p.site),
+            Self::ValueCall(p) => Some(p.site),
+            Self::Try(p) => Some(p.site),
+            Self::Binary(p) => Some(p.site),
+            Self::Unary(p) => Some(p.site),
+            Self::Cast(p) => Some(p.site),
+            Self::MutDemand(p) => Some(p.site),
+            Self::Obligation(_) | Self::Negation(_) | Self::TypeEquality(_) => None,
+        }
+    }
 }
 
 struct TaskSlot<'db> {
@@ -77,6 +123,7 @@ pub(super) struct WorklistScheduler<'db> {
     var_watchers: FxHashMap<InferenceKey<'db>, SmallVec<[TaskId; 4]>>,
     expr_watchers: FxHashMap<ExprId, SmallVec<[TaskId; 2]>>,
     closure_watchers: FxHashMap<ExprId, SmallVec<[TaskId; 2]>>,
+    expr_producers: FxHashMap<ExprId, TaskId>,
     ready_queue: VecDeque<TaskId>,
     #[cfg(test)]
     schedule_order: ScheduleOrder,
@@ -104,6 +151,7 @@ impl<'db> WorklistScheduler<'db> {
             var_watchers: FxHashMap::default(),
             expr_watchers: FxHashMap::default(),
             closure_watchers: FxHashMap::default(),
+            expr_producers: FxHashMap::default(),
             ready_queue: VecDeque::new(),
             #[cfg(test)]
             schedule_order,
@@ -123,6 +171,9 @@ impl<'db> WorklistScheduler<'db> {
 
     pub(super) fn push(&mut self, task: ScheduledTask<'db>) -> TaskId {
         let id = TaskId(u32::try_from(self.tasks.len()).expect("scheduler task arena overflow"));
+        if let Some(expr) = task.expr_id() {
+            self.expr_producers.insert(expr, id);
+        }
         self.tasks.push(TaskSlot {
             task: Some(task),
             watched_vars: SmallVec::new(),
@@ -134,6 +185,44 @@ impl<'db> WorklistScheduler<'db> {
         id
     }
 
+    pub(super) fn has_pending_expr(&self, expr: ExprId) -> bool {
+        self.expr_producers.contains_key(&expr)
+    }
+
+    pub(super) fn expr_producer(&self, expr: ExprId) -> Option<TaskId> {
+        self.expr_producers.get(&expr).copied()
+    }
+
+    pub(super) fn clear_producer_if_eq(&mut self, expr: ExprId, id: TaskId) {
+        if self.expr_producers.get(&expr) == Some(&id) {
+            self.expr_producers.remove(&expr);
+        }
+    }
+
+    pub(super) fn remove_ids(&mut self, ids: &[TaskId]) {
+        for &id in ids {
+            let Some(slot) = self.tasks.get_mut(id.0 as usize) else {
+                continue;
+            };
+            slot.in_queue = false;
+            if let Some(task) = slot.task.take() {
+                if let Some(expr) = task.expr_id() {
+                    self.clear_producer_if_eq(expr, id);
+                }
+                self.unsubscribe(id);
+            }
+        }
+    }
+
+    pub(super) fn iter_tasks_with_ids(
+        &self,
+    ) -> impl Iterator<Item = (TaskId, &ScheduledTask<'db>)> {
+        self.tasks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| slot.task.as_ref().map(|task| (TaskId(idx as u32), task)))
+    }
+
     pub(super) fn checkpoint_len(&self) -> usize {
         self.tasks.len()
     }
@@ -143,7 +232,15 @@ impl<'db> WorklistScheduler<'db> {
             return;
         }
         for idx in len..self.tasks.len() {
-            self.unsubscribe(TaskId(idx as u32));
+            let id = TaskId(idx as u32);
+            if let Some(expr) = self.tasks[idx]
+                .task
+                .as_ref()
+                .and_then(ScheduledTask::expr_id)
+            {
+                self.clear_producer_if_eq(expr, id);
+            }
+            self.unsubscribe(id);
         }
         self.tasks.truncate(len);
         self.ready_queue.retain(|id| (id.0 as usize) < len);
@@ -271,6 +368,9 @@ impl<'db> WorklistScheduler<'db> {
             if !watchers.contains(&id) {
                 watchers.push(id);
             }
+        }
+        if let Some(expr) = task.expr_id() {
+            self.expr_producers.insert(expr, id);
         }
         let slot = &mut self.tasks[id.0 as usize];
         slot.task = Some(task);
@@ -433,6 +533,7 @@ impl<'db> WorklistScheduler<'db> {
         self.var_watchers.clear();
         self.expr_watchers.clear();
         self.closure_watchers.clear();
+        self.expr_producers.clear();
         out
     }
 
@@ -470,16 +571,16 @@ impl<'db> WorklistScheduler<'db> {
             .collect()
     }
 
-    pub(super) fn has_pending_method_in(
+    pub(super) fn has_pending_work_in(
         &self,
         closure: ClosureDef<'db>,
         site_closure: impl Fn(SiteId) -> Option<ClosureDef<'db>>,
     ) -> bool {
-        self.tasks.iter().any(|slot| {
-            matches!(
-                &slot.task,
-                Some(ScheduledTask::Method(pending)) if site_closure(pending.site) == Some(closure)
-            )
+        self.tasks.iter().any(|slot| match &slot.task {
+            Some(ScheduledTask::Effects(_)) | None => false,
+            Some(task) => task
+                .site()
+                .is_some_and(|site| site_closure(site) == Some(closure)),
         })
     }
 

@@ -1203,6 +1203,18 @@ impl<'db> TyChecker<'db> {
         }
 
         if *op == UnOp::Deref {
+            if prop.ty.base_ty(self.db).is_ty_var(self.db) && !prop.ty.is_integral_var(self.db) {
+                let result_ty = self.fresh_ty();
+                let site = self.capture_lexical_site(Some(expr));
+                self.env.register_pending_unary(super::env::PendingUnary {
+                    expr,
+                    inner: *lhs,
+                    op: *op,
+                    result_ty,
+                    site,
+                });
+                return ExprProp::new(result_ty, true);
+            }
             // Calldata and code are read-only spaces.
             if let Some((pointee, space)) = prop.ty.as_ptr(self.db) {
                 return ExprProp::new(
@@ -1241,56 +1253,20 @@ impl<'db> TyChecker<'db> {
         }
 
         if matches!(op, UnOp::Mut | UnOp::Ref) {
-            if *op == UnOp::Mut {
-                match self.select_mut_place(*lhs) {
-                    MutPlaceStatus::Selected => {
-                        prop = self.env.typed_expr(*lhs).expect("selected place is typed");
-                    }
-                    MutPlaceStatus::Rejected => {
-                        self.consume_access(*lhs);
-                        return ExprProp::invalid(self.db);
-                    }
-                    MutPlaceStatus::NotElevatable => {}
-                }
+            if *op == UnOp::Mut && self.env.has_pending_expr(*lhs) {
+                let result_ty = self.fresh_ty();
+                let site = self.capture_lexical_site(Some(expr));
+                self.env
+                    .register_pending_mut_demand(super::env::PendingMutDemand {
+                        expr,
+                        target: *lhs,
+                        kind: super::env::MutDemandKind::Borrow,
+                        result_ty,
+                        site,
+                    });
+                return ExprProp::new(result_ty, true);
             }
-            // A value of an opaque shape is passed on whole, at its mode:
-            // `mut d.at()` calls the projection at `mut`.
-            if let Some(shape @ Shape::Opaque(_)) = &prop.shape {
-                self.consume_access(*lhs);
-                if *op == UnOp::Mut && !shape.has_access_of(self.db, BorrowKind::Mut) {
-                    self.report_cannot_borrow_mut(*lhs, expr.span(self.body()).into());
-                    return ExprProp::invalid(self.db);
-                }
-                return prop;
-            }
-            if !self.env.is_place_expr(*lhs) {
-                self.push_diag(BodyDiag::BorrowFromNonPlace {
-                    primary: expr.span(self.body()).into(),
-                });
-                return ExprProp::invalid(self.db);
-            }
-            // A projection's result is a place: `mut v.at(i)` opens an
-            // access inside the projection's grant.
-            self.consume_access(*lhs);
-
-            let place_ty = prop.ty;
-            let borrow_provider = self.access_provider(*lhs);
-
-            let kind = if *op == UnOp::Mut {
-                if !prop.is_mut {
-                    self.report_cannot_borrow_mut(*lhs, expr.span(self.body()).into());
-                    return ExprProp::invalid(self.db);
-                }
-                BorrowKind::Mut
-            } else {
-                BorrowKind::Ref
-            };
-            return ExprProp {
-                is_mut: kind == BorrowKind::Mut,
-                borrow_provider,
-                shape: Some(Shape::Access(kind, place_ty)),
-                ..ExprProp::new(place_ty, false)
-            };
+            return self.finish_borrow_unary(expr, *lhs, *op, prop);
         }
 
         if prop.ty.contains_type_eval(self.db) {
@@ -1306,12 +1282,133 @@ impl<'db> TyChecker<'db> {
         }
 
         let base_ty = prop.ty.base_ty(self.db);
+        if let TyData::TyVar(var) = base_ty.data(self.db)
+            && !matches!(var.sort, TyVarSort::String { .. })
+        {
+            let result_ty = self.fresh_ty();
+            let site = self.capture_lexical_site(Some(expr));
+            self.env.register_pending_unary(super::env::PendingUnary {
+                expr,
+                inner: *lhs,
+                op: *op,
+                result_ty,
+                site,
+            });
+            return ExprProp::new(result_ty, true);
+        }
+
+        self.finish_unary_op(expr, *lhs, *op, prop)
+    }
+
+    pub(super) fn finish_borrow_unary(
+        &mut self,
+        expr: ExprId,
+        lhs: ExprId,
+        op: UnOp,
+        mut prop: ExprProp<'db>,
+    ) -> ExprProp<'db> {
+        if op == UnOp::Mut {
+            match self.select_mut_place(lhs) {
+                MutPlaceStatus::Selected => {
+                    prop = self.env.typed_expr(lhs).expect("selected place is typed");
+                }
+                MutPlaceStatus::Rejected => {
+                    self.consume_access(lhs);
+                    return ExprProp::invalid(self.db);
+                }
+                MutPlaceStatus::NotElevatable => {}
+            }
+        }
+        // A value of an opaque shape is passed on whole, at its mode:
+        // `mut d.at()` calls the projection at `mut`.
+        if let Some(shape @ Shape::Opaque(_)) = &prop.shape {
+            self.consume_access(lhs);
+            if op == UnOp::Mut && !shape.has_access_of(self.db, BorrowKind::Mut) {
+                self.report_cannot_borrow_mut(lhs, expr.span(self.body()).into());
+                return ExprProp::invalid(self.db);
+            }
+            return prop;
+        }
+        if !self.env.is_place_expr(lhs) {
+            self.push_diag(BodyDiag::BorrowFromNonPlace {
+                primary: expr.span(self.body()).into(),
+            });
+            return ExprProp::invalid(self.db);
+        }
+        // A projection's result is a place: `mut v.at(i)` opens an
+        // access inside the projection's grant.
+        self.consume_access(lhs);
+
+        let place_ty = prop.ty;
+        let borrow_provider = self.access_provider(lhs);
+
+        let kind = if op == UnOp::Mut {
+            if !prop.is_mut {
+                self.report_cannot_borrow_mut(lhs, expr.span(self.body()).into());
+                return ExprProp::invalid(self.db);
+            }
+            BorrowKind::Mut
+        } else {
+            BorrowKind::Ref
+        };
+        ExprProp {
+            is_mut: kind == BorrowKind::Mut,
+            borrow_provider,
+            shape: Some(Shape::Access(kind, place_ty)),
+            ..ExprProp::new(place_ty, false)
+        }
+    }
+
+    pub(super) fn finish_unary_op(
+        &mut self,
+        expr: ExprId,
+        lhs: ExprId,
+        op: UnOp,
+        mut prop: ExprProp<'db>,
+    ) -> ExprProp<'db> {
+        let op = self.access_op(expr, op);
+        prop.ty = prop.ty.fold_with(self.db, &mut self.table);
+        if prop.ty.contains_type_eval(self.db) {
+            prop.ty = self.normalize_ty(prop.ty);
+            if prop.ty.has_invalid(self.db) {
+                if let Some(diag) =
+                    emit_invalid_ty_error(self.db, prop.ty, lhs.span(self.body()).into())
+                {
+                    self.push_diag(diag);
+                }
+                return ExprProp::invalid(self.db);
+            }
+        }
+
+        if matches!(op, UnOp::Plus | UnOp::Minus | UnOp::Not | UnOp::BitNot)
+            && self.refuse_waiting_literal(prop.ty, lhs.span(self.body()).into())
+        {
+            return ExprProp::invalid(self.db);
+        }
+
+        if op == UnOp::Deref {
+            if let Some((pointee, space)) = prop.ty.as_ptr(self.db) {
+                return ExprProp::new(
+                    pointee,
+                    !matches!(space, AddressSpace::Calldata | AddressSpace::Code),
+                );
+            }
+            let expected = TyId::ptr_to(self.db, self.fresh_ty());
+            self.push_diag(BodyDiag::TypeMismatch {
+                span: lhs.span(self.body()).into(),
+                expected,
+                given: prop.ty,
+            });
+            return ExprProp::invalid(self.db);
+        }
+
+        let base_ty = prop.ty.base_ty(self.db);
         if base_ty.is_ty_var(self.db) {
             self.report_type_must_be_known(prop.ty, lhs.span(self.body()).into());
             return ExprProp::invalid(self.db);
         }
 
-        if *op == UnOp::Plus {
+        if op == UnOp::Plus {
             if prop.ty.is_integral(self.db) {
                 return prop;
             }
@@ -1320,12 +1417,12 @@ impl<'db> TyChecker<'db> {
             return ExprProp::invalid(self.db);
         }
 
-        if let Some(builtin) = self.builtin_unary_op(prop.ty, *op) {
+        if let Some(builtin) = self.builtin_unary_op(prop.ty, op) {
             self.env
                 .register_builtin_op(expr, BuiltinOp::Unary(builtin));
             return ExprProp::new(prop.ty, true);
         }
-        let op = self.mode_op(prop.ty, *op);
+        let op = self.mode_op(prop.ty, op);
         self.check_ops_trait(expr, prop.ty, &op, None)
     }
 
@@ -1428,6 +1525,31 @@ impl<'db> TyChecker<'db> {
         if ty.has_invalid(self.db) {
             return ExprProp::invalid(self.db);
         }
+        if matches!(ty.data(self.db), TyData::TyVar(_)) {
+            let result_ty = self.fresh_ty();
+            let site = self.capture_lexical_site(Some(expr));
+            self.env.register_pending_try(super::env::PendingTry {
+                expr,
+                inner,
+                result_ty,
+                site,
+            });
+            return ExprProp::new(result_ty, true);
+        }
+        self.finish_try_expr(expr, inner, prop)
+    }
+
+    pub(super) fn finish_try_expr(
+        &mut self,
+        expr: ExprId,
+        inner: ExprId,
+        prop: ExprProp<'db>,
+    ) -> ExprProp<'db> {
+        let ty = prop.ty.fold_with(self.db, &mut self.table);
+        let ty = self.normalize_ty(ty);
+        if ty.has_invalid(self.db) {
+            return ExprProp::invalid(self.db);
+        }
         let scope = self.env.scope();
         let Some(kind) = sum_kind(self.db, scope, ty) else {
             self.push_diag(BodyDiag::TryOnNonSum {
@@ -1515,7 +1637,6 @@ impl<'db> TyChecker<'db> {
             return ExprProp::new(to, true);
         }
 
-        let from_leaf = self.peel_transparent_newtypes(from);
         let to_leaf = self.peel_transparent_newtypes(to);
         let literal = match inner_expr.data(self.db, self.body()) {
             Partial::Present(Expr::Lit(LitKind::Int(integer))) => Some((*integer, false)),
@@ -1572,21 +1693,67 @@ impl<'db> TyChecker<'db> {
         };
 
         if literal.is_none() {
-            // Fail if the source type is unknown.
             if from.base_ty(self.db).is_ty_var(self.db) {
-                self.report_type_must_be_known(from, inner_expr.span(self.body()).into());
-                return ExprProp::invalid(self.db);
+                let result_ty = self.fresh_ty();
+                let site = self.capture_lexical_site(Some(expr));
+                self.env.register_pending_cast(super::env::PendingCast {
+                    expr,
+                    inner: inner_expr,
+                    target_ty: to,
+                    result_ty,
+                    site,
+                });
+                return ExprProp::new(result_ty, true);
             }
-
-            if self.is_lossless_cast(from, to)
-                || self.is_provably_lossless_cast_expr(inner_expr, from, to)
-            {
-                return ExprProp::new(to, true);
-            }
+            return self.finish_non_literal_cast(expr, inner_expr, from, to);
         }
 
         // Only a conversion between integers can fail for being lossy; any
         // other failing cast is one `as` has no rule for.
+        self.report_invalid_cast(expr, from, to, literal)
+    }
+
+    pub(super) fn finish_non_literal_cast(
+        &mut self,
+        expr: ExprId,
+        inner_expr: ExprId,
+        from: TyId<'db>,
+        to: TyId<'db>,
+    ) -> ExprProp<'db> {
+        let from = from.fold_with(self.db, &mut self.table);
+        let from = self.normalize_ty(from);
+        let to = to.fold_with(self.db, &mut self.table);
+        let to = self.normalize_ty(to);
+        if from.has_invalid(self.db) || to.has_invalid(self.db) {
+            return ExprProp::invalid(self.db);
+        }
+        if self.refuse_waiting_literal(from, inner_expr.span(self.body()).into()) {
+            return ExprProp::invalid(self.db);
+        }
+        if from == to {
+            return ExprProp::new(to, true);
+        }
+        if from.base_ty(self.db).is_ty_var(self.db) {
+            self.report_type_must_be_known(from, inner_expr.span(self.body()).into());
+            return ExprProp::invalid(self.db);
+        }
+        if self.is_lossless_cast(from, to)
+            || self.is_provably_lossless_cast_expr(inner_expr, from, to)
+        {
+            return ExprProp::new(to, true);
+        }
+        self.report_invalid_cast(expr, from, to, None)
+    }
+
+    fn report_invalid_cast(
+        &mut self,
+        expr: ExprId,
+        from: TyId<'db>,
+        to: TyId<'db>,
+        literal: Option<(&BigUint, bool)>,
+    ) -> ExprProp<'db> {
+        let from_leaf = self.peel_transparent_newtypes(from);
+        let to_leaf = self.peel_transparent_newtypes(to);
         let db = self.db;
         let lossy = from_leaf.is_integral(db) && to_leaf.is_integral(db);
         let note = if let Some((value, negative)) = literal
@@ -1850,42 +2017,34 @@ impl<'db> TyChecker<'db> {
 
         let lhs_place_ty = lhs.ty;
         if matches!(op, BinOp::Index) {
-            // The indexed base is a place, possibly a projection's result.
-            self.consume_access(lhs_expr);
-        }
-        if matches!(op, BinOp::Index) && lhs_place_ty.is_array(self.db) {
-            // Built-in array indexing (TODO: move to trait impl)
-            let args = lhs_place_ty.generic_args(self.db);
-            let elem_ty = args[0];
-            let index_ty = args[1].const_ty_ty(self.db).unwrap();
-            self.check_expr(rhs_expr, index_ty);
-            // Check the index for static array
-            if let Some(index) = self.try_eval_static_int(rhs_expr, index_ty)
-                && let Some(len) = lhs_place_ty.array_len(self.db)
-                && index.data(self.db) >= &BigUint::from(len)
+            let folded_lhs = lhs_place_ty.fold_with(self.db, &mut self.table);
+            let folded_lhs = self.normalize_ty(folded_lhs);
+            if let TyData::TyVar(var) = folded_lhs.data(self.db)
+                && !matches!(var.sort, TyVarSort::String { .. })
             {
-                self.push_diag(BodyDiag::ArrayIndexOutOfBounds {
-                    primary: rhs_expr.span(self.body()).into(),
-                    index,
-                    len,
-                })
+                let site = self.capture_lexical_site(Some(expr));
+                let rhs_slot = super::env::ArgSlot::Unchecked {
+                    expr: rhs_expr,
+                    site,
+                    need: super::env::ContextNeed::ContextIndependent,
+                };
+                let result_ty = self.fresh_ty();
+                self.env.register_pending_index(super::env::PendingIndex {
+                    expr,
+                    lhs: lhs_expr,
+                    rhs: rhs_expr,
+                    rhs_slot,
+                    result_ty,
+                    site,
+                });
+                return ExprProp::new(result_ty, lhs.is_mut);
             }
-            return ExprProp::new(elem_ty, lhs.is_mut);
-        }
-        if matches!(op, BinOp::Index) {
-            let base_ty = self.normalize_ty(lhs_place_ty);
-            if let Some((key_ty, output_ty)) = crate::analysis::ty::state_index_tys(
-                self.db,
-                self.env.scope(),
-                base_ty,
-                self.env.assumptions(),
-            ) {
-                // An entry of a collection whose elements are places is a
-                // place, mutable through a mutable base, like an array element.
-                self.check_expr(rhs_expr, key_ty);
-                self.env.record_place_entry(expr);
-                return ExprProp::new(output_ty, lhs.is_mut);
-            }
+            let rhs_slot = super::env::ArgSlot::Unchecked {
+                expr: rhs_expr,
+                site: self.capture_lexical_site(Some(expr)),
+                need: super::env::ContextNeed::ContextIndependent,
+            };
+            return self.finish_index_expr(expr, lhs, lhs_expr, rhs_expr, rhs_slot);
         }
 
         let mut lhs = lhs;
@@ -1923,16 +2082,141 @@ impl<'db> TyChecker<'db> {
             return ExprProp::invalid(self.db);
         }
 
-        // Fail if lhs ty is unknown. An open string literal's operator is
-        // looked up on the types the literal may take.
+        // Defer if lhs ty is an unresolved non-Integral, non-String TyVar.
+        let folded_lhs = lhs.ty.fold_with(self.db, &mut self.table);
+        if let TyData::TyVar(var) = folded_lhs.base_ty(self.db).data(self.db)
+            && !matches!(var.sort, TyVarSort::String { .. } | TyVarSort::Integral)
+        {
+            self.check_expr_unknown(rhs_expr);
+            let result_ty = if matches!(op, BinOp::Comp(_)) {
+                TyId::bool(self.db)
+            } else {
+                self.fresh_ty()
+            };
+            let site = self.capture_lexical_site(Some(expr));
+            self.env.register_pending_binary(super::env::PendingBinary {
+                expr,
+                lhs: lhs_expr,
+                rhs: rhs_expr,
+                op,
+                result_ty,
+                site,
+            });
+            return ExprProp::new(result_ty, true);
+        }
+
+        let op = self.mode_op(lhs.ty, op);
+        self.check_ops_trait(expr, lhs.ty, &op, Some(rhs_expr))
+    }
+
+    pub(super) fn finish_index_expr(
+        &mut self,
+        expr: ExprId,
+        lhs: ExprProp<'db>,
+        lhs_expr: ExprId,
+        rhs_expr: ExprId,
+        rhs_slot: super::env::ArgSlot,
+    ) -> ExprProp<'db> {
+        let lhs_place_ty = lhs.ty.fold_with(self.db, &mut self.table);
+        let lhs_place_ty = self.normalize_ty(lhs_place_ty);
+        if lhs_place_ty.has_invalid(self.db) {
+            return ExprProp::invalid(self.db);
+        }
+        self.consume_access(lhs_expr);
+        let check_rhs_expected =
+            |this: &mut Self, slot: super::env::ArgSlot, expected_ty| match slot {
+                super::env::ArgSlot::Checked { expr: r } => {
+                    let prop = this
+                        .env
+                        .typed_expr(r)
+                        .unwrap_or_else(|| ExprProp::invalid(this.db));
+                    this.unify_ty(Typeable::Expr(r, prop.clone()), prop.ty, expected_ty);
+                }
+                super::env::ArgSlot::Unchecked {
+                    expr: r,
+                    site: r_site,
+                    ..
+                } => {
+                    let saved = this.enter_lexical_site(r_site);
+                    this.check_expr(r, expected_ty);
+                    this.leave_lexical_site(saved);
+                }
+            };
+        if lhs_place_ty.is_array(self.db) {
+            let args = lhs_place_ty.generic_args(self.db);
+            let elem_ty = args[0];
+            let index_ty = args[1].const_ty_ty(self.db).unwrap();
+            check_rhs_expected(self, rhs_slot, index_ty);
+            if let Some(index) = self.try_eval_static_int(rhs_expr, index_ty)
+                && let Some(len) = lhs_place_ty.array_len(self.db)
+                && index.data(self.db) >= &BigUint::from(len)
+            {
+                self.push_diag(BodyDiag::ArrayIndexOutOfBounds {
+                    primary: rhs_expr.span(self.body()).into(),
+                    index,
+                    len,
+                })
+            }
+            return ExprProp::new(elem_ty, lhs.is_mut);
+        }
+        if let Some((key_ty, output_ty)) = crate::analysis::ty::state_index_tys(
+            self.db,
+            self.env.scope(),
+            lhs_place_ty,
+            self.env.assumptions(),
+        ) {
+            check_rhs_expected(self, rhs_slot, key_ty);
+            self.env.record_place_entry(expr);
+            return ExprProp::new(output_ty, lhs.is_mut);
+        }
+        if self.refuse_waiting_literal(lhs_place_ty, lhs_expr.span(self.body()).into()) {
+            return ExprProp::invalid(self.db);
+        }
+        if let TyData::TyVar(var) = lhs_place_ty.base_ty(self.db).data(self.db)
+            && !matches!(var.sort, TyVarSort::String { .. })
+        {
+            self.report_type_must_be_known(lhs_place_ty, lhs_expr.span(self.body()).into());
+            return ExprProp::invalid(self.db);
+        }
+        let op = self.mode_op(lhs_place_ty, BinOp::Index);
+        self.check_ops_trait(expr, lhs_place_ty, &op, Some(rhs_expr))
+    }
+
+    pub(super) fn finish_binary_expr(
+        &mut self,
+        expr: ExprId,
+        lhs_expr: ExprId,
+        rhs_expr: ExprId,
+        op: BinOp,
+        mut lhs: ExprProp<'db>,
+        rhs: ExprProp<'db>,
+    ) -> ExprProp<'db> {
+        let lhs_ty = lhs.ty.fold_with(self.db, &mut self.table);
+        lhs.ty = self.normalize_ty(lhs_ty);
+        if lhs.ty.has_invalid(self.db) {
+            return ExprProp::invalid(self.db);
+        }
+        if let Some(builtin) = self.builtin_binary_op(lhs.ty, op) {
+            let rhs_ty = rhs.ty.fold_with(self.db, &mut self.table);
+            self.unify_ty(Typeable::Expr(rhs_expr, rhs), rhs_ty, lhs.ty);
+            self.env
+                .register_builtin_op(expr, BuiltinOp::Binary(builtin));
+            let ty = if matches!(op, BinOp::Comp(_)) {
+                TyId::bool(self.db)
+            } else {
+                lhs.ty
+            };
+            return ExprProp::new(ty, true);
+        }
+        if self.refuse_waiting_literal(lhs.ty, lhs_expr.span(self.body()).into()) {
+            return ExprProp::invalid(self.db);
+        }
         if let TyData::TyVar(var) = lhs.ty.base_ty(self.db).data(self.db)
             && !matches!(var.sort, TyVarSort::String { .. })
         {
-            self.check_expr_unknown(rhs_expr);
             self.report_type_must_be_known(lhs.ty, lhs_expr.span(self.body()).into());
             return ExprProp::invalid(self.db);
         }
-
         let op = self.mode_op(lhs.ty, op);
         self.check_ops_trait(expr, lhs.ty, &op, Some(rhs_expr))
     }
@@ -2489,6 +2773,35 @@ impl<'db> TyChecker<'db> {
         callee_prop: ExprProp<'db>,
         args: &[HirCallArg<'db>],
     ) -> ExprProp<'db> {
+        let folded_callee = callee_prop.ty.fold_with(self.db, &mut self.table);
+        if let TyData::TyVar(var) = folded_callee.base_ty(self.db).data(self.db)
+            && !matches!(var.sort, TyVarSort::String { .. })
+        {
+            let arg_slots = self.classify_unknown_receiver_arg_slots(expr, args);
+            let result_ty = self.fresh_ty();
+            let site = self.capture_lexical_site(Some(expr));
+            self.env
+                .register_pending_value_call(super::env::PendingValueCall {
+                    expr,
+                    callee,
+                    arg_slots,
+                    result_ty,
+                    site,
+                });
+            return ExprProp::new(result_ty, true);
+        }
+        self.resolve_value_call_with_callee(expr, callee, callee_prop, args, None, None)
+    }
+
+    pub(super) fn resolve_value_call_with_callee(
+        &mut self,
+        expr: ExprId,
+        callee: ExprId,
+        callee_prop: ExprProp<'db>,
+        args: &[HirCallArg<'db>],
+        arg_slots: Option<Vec<super::env::ArgSlot>>,
+        existing_result_ty: Option<TyId<'db>>,
+    ) -> ExprProp<'db> {
         let call_span = expr.span(self.body()).into_call_expr();
         let callee_span: DynLazySpan<'db> = callee.span(self.body()).into();
         let callee_ty = if callee_prop.ty.contains_type_eval(self.db) {
@@ -2519,8 +2832,9 @@ impl<'db> TyChecker<'db> {
                     &canonical,
                     ambiguous,
                     args,
-                    None,
+                    arg_slots,
                     callee_span,
+                    existing_result_ty,
                 );
             }
             Err(MethodSelectionError::ReceiverTypeMustBeKnown) => {
@@ -2569,7 +2883,7 @@ impl<'db> TyChecker<'db> {
             return ExprProp::invalid(self.db);
         }
         self.env.record_value_call(expr);
-        let mut arg_slots = self.fresh_call_arg_slots(expr, args);
+        let mut arg_slots = arg_slots.unwrap_or_else(|| self.fresh_call_arg_slots(expr, args));
         let args_admission = callable.check_args(
             self,
             expr,
@@ -3034,7 +3348,7 @@ impl<'db> TyChecker<'db> {
 
     /// Reports at `at` that the type `ty` must be known; if `ty` is the result of
     /// a deferred call on an open literal, as that literal's type is needed.
-    fn report_type_must_be_known(&mut self, ty: TyId<'db>, at: DynLazySpan<'db>) {
+    pub(super) fn report_type_must_be_known(&mut self, ty: TyId<'db>, at: DynLazySpan<'db>) {
         let ty = ty.fold_with(self.db, &mut self.table);
         let call = (0..self.deferred_literal_calls.len()).find(|&i| {
             let result = self.deferred_literal_calls[i].result;
@@ -3048,6 +3362,34 @@ impl<'db> TyChecker<'db> {
             None => BodyDiag::TypeMustBeKnown(at),
         };
         self.push_diag(diag);
+    }
+
+    /// Pre-Stratum-4 Option 2A barrier check: reports `8-0014` if `ty` waits
+    /// on an open string literal (either via an associated-type projection or
+    /// via a still-unresolved `deferred_literal_calls` entry).
+    pub(super) fn refuse_waiting_literal_or_deferred_call(
+        &mut self,
+        ty: TyId<'db>,
+        at: DynLazySpan<'db>,
+    ) -> bool {
+        if self.refuse_waiting_literal(ty, at.clone()) {
+            return true;
+        }
+        let ty = ty.fold_with(self.db, &mut self.table);
+        let call = (0..self.deferred_literal_calls.len()).find(|&i| {
+            let entry = &self.deferred_literal_calls[i];
+            self.env.callable_expr(entry.call).is_none()
+                && entry.result.fold_with(self.db, &mut self.table) == ty
+        });
+        if let Some(i) = call {
+            let literal = self.deferred_literal_calls[i].literal.clone();
+            self.push_diag(BodyDiag::StringLiteralTypeNeeded {
+                primary: at,
+                literal,
+            });
+            return true;
+        }
+        false
     }
 
     /// Where the literal a deferred call waits on is written, for the call
@@ -3073,6 +3415,7 @@ impl<'db> TyChecker<'db> {
         args: &[HirCallArg<'db>],
         arg_slots: Option<Vec<super::env::ArgSlot>>,
         span: DynLazySpan<'db>,
+        existing_result_ty: Option<TyId<'db>>,
     ) -> ExprProp<'db> {
         let method_name = ambiguous.candidates[0]
             .cand
@@ -3081,8 +3424,13 @@ impl<'db> TyChecker<'db> {
             .to_opt()
             .expect("trait methods have names");
         let candidates = self.pending_method_candidates(ambiguous, canonical, method_name);
-        let arg_slots = arg_slots
-            .unwrap_or_else(|| self.prepare_method_arg_slots(expr, args, &candidates, &[]));
+        let arg_slots = match arg_slots {
+            Some(mut slots) => {
+                self.refine_arg_slots(args, &mut slots, &candidates, &[]);
+                slots
+            }
+            None => self.prepare_method_arg_slots(expr, args, &candidates, &[]),
+        };
         self.defer_pending_method(
             expr,
             receiver_ty,
@@ -3092,6 +3440,7 @@ impl<'db> TyChecker<'db> {
             arg_slots,
             span,
             false,
+            existing_result_ty,
         )
         .expect("a call without a candidate is deferred")
     }
@@ -3111,8 +3460,9 @@ impl<'db> TyChecker<'db> {
         arg_slots: Vec<super::env::ArgSlot>,
         span: DynLazySpan<'db>,
         refuse_unfit: bool,
+        existing_result_ty: Option<TyId<'db>>,
     ) -> Result<ExprProp<'db>, Vec<super::env::ArgSlot>> {
-        let typed = ExprProp::new(self.fresh_ty(), true);
+        let typed = ExprProp::new(existing_result_ty.unwrap_or_else(|| self.fresh_ty()), true);
         self.env.type_expr(expr, typed.clone());
         if let Some(literal) = self.open_literal_sort(receiver_ty) {
             let literal = self.string_literal_span(literal.var);
@@ -4816,6 +5166,142 @@ impl<'db> TyChecker<'db> {
         out
     }
 
+    fn is_strictly_context_independent(
+        db: &dyn HirAnalysisDb,
+        body: crate::hir_def::Body<'_>,
+        expr: ExprId,
+    ) -> bool {
+        matches!(
+            expr.data(db, body),
+            Partial::Present(
+                Expr::Call(..)
+                    | Expr::MethodCall(..)
+                    | Expr::RecordInit(..)
+                    | Expr::Field(..)
+                    | Expr::Bin(..)
+                    | Expr::Un(..)
+                    | Expr::Cast(..)
+                    | Expr::Try(..)
+                    | Expr::Lit(LitKind::Int(_) | LitKind::Bool(_))
+            )
+        )
+    }
+
+    fn classify_unknown_single_arg_slot(
+        &mut self,
+        call_expr: ExprId,
+        arg_expr: ExprId,
+    ) -> super::env::ArgSlot {
+        let db = self.db;
+        let body = self.body();
+        if self.env.typed_expr(arg_expr).is_some() {
+            return super::env::ArgSlot::Checked { expr: arg_expr };
+        }
+        if Self::is_strictly_context_independent(db, body, arg_expr) {
+            self.check_expr_unknown(arg_expr);
+            return super::env::ArgSlot::Checked { expr: arg_expr };
+        }
+        let site = self.capture_lexical_site(Some(call_expr));
+        let need = if super::callable::expr_may_wrap_closure(db, body, arg_expr) {
+            super::env::ContextNeed::NeedsCallbackShape
+        } else if super::callable::expr_is_string_or_string_tuple(db, body, arg_expr) {
+            super::env::ContextNeed::NeedsLiteralBytesHint
+        } else if super::callable::expr_may_denote_type_val(db, body, arg_expr) {
+            super::env::ContextNeed::NeedsTypeValueHint
+        } else {
+            super::env::ContextNeed::ContextIndependent
+        };
+        super::env::ArgSlot::Unchecked {
+            expr: arg_expr,
+            site,
+            need,
+        }
+    }
+
+    fn classify_unknown_receiver_arg_slots(
+        &mut self,
+        call_expr: ExprId,
+        args: &[HirCallArg<'db>],
+    ) -> Vec<super::env::ArgSlot> {
+        args.iter()
+            .map(|arg| self.classify_unknown_single_arg_slot(call_expr, arg.expr))
+            .collect()
+    }
+
+    fn refine_arg_slots(
+        &mut self,
+        args: &[HirCallArg<'db>],
+        slots: &mut [super::env::ArgSlot],
+        candidates: &[PendingMethodCandidate<'db>],
+        extra_methods: &[Func<'db>],
+    ) {
+        let db = self.db;
+        let body = self.body();
+        let scope = self.env.scope();
+        let assumptions = self.env.assumptions();
+        for (i, (arg, slot)) in args.iter().zip(slots.iter_mut()).enumerate() {
+            let super::env::ArgSlot::Unchecked { expr, site, .. } = *slot else {
+                continue;
+            };
+            if self.env.typed_expr(expr).is_some() {
+                *slot = super::env::ArgSlot::Checked { expr };
+                continue;
+            }
+            let param_idx = i + 1;
+            let mut any_type_val = false;
+            let mut any_bytes = false;
+            for cand in candidates {
+                let param_tys = cand.method.arg_tys(db);
+                if let Some(param) = param_tys.get(param_idx) {
+                    let method_params = CallableDef::Func(cand.method).params(db);
+                    let trait_args = cand.inst.args(db);
+                    let prefix_len = trait_args.len().min(method_params.len());
+                    let mut full_args = Vec::with_capacity(method_params.len());
+                    full_args.extend_from_slice(&trait_args[..prefix_len]);
+                    if method_params.len() > prefix_len {
+                        full_args.extend_from_slice(&method_params[prefix_len..]);
+                    }
+                    let ty = normalize_ty(
+                        db,
+                        crate::analysis::ty::normalize::normalize_with_trait_evidence(
+                            db,
+                            param.instantiate(db, &full_args),
+                            cand.method.scope(),
+                            cand.inst,
+                        ),
+                        scope,
+                        assumptions,
+                    );
+                    any_type_val |= ty.is_type_val(db).is_some();
+                    any_bytes |= self.string_literal_should_use_byte_array(ty);
+                }
+            }
+            for &method in extra_methods {
+                let param_tys = method.arg_tys(db);
+                if let Some(param) = param_tys.get(param_idx) {
+                    let ty = param.instantiate_identity();
+                    any_type_val |= ty.is_type_val(db).is_some();
+                    any_bytes |= self.string_literal_should_use_byte_array(ty);
+                }
+            }
+            let need = super::callable::classify_arg_context_need(
+                db,
+                body,
+                arg.expr,
+                any_type_val,
+                any_bytes,
+            );
+            if need == super::env::ContextNeed::ContextIndependent {
+                let saved = self.enter_lexical_site(site);
+                self.check_expr_unknown(expr);
+                self.leave_lexical_site(saved);
+                *slot = super::env::ArgSlot::Checked { expr };
+            } else {
+                *slot = super::env::ArgSlot::Unchecked { expr, site, need };
+            }
+        }
+    }
+
     fn check_method_call(
         &mut self,
         expr: ExprId,
@@ -4844,6 +5330,57 @@ impl<'db> TyChecker<'db> {
             return ExprProp::invalid(self.db);
         }
 
+        let folded_recv = receiver_prop.ty.fold_with(self.db, &mut self.table);
+        if let TyData::TyVar(var) = folded_recv.base_ty(self.db).data(self.db)
+            && !matches!(var.sort, TyVarSort::String { .. })
+        {
+            let arg_slots = self.classify_unknown_receiver_arg_slots(expr, args);
+            let result_ty = self.fresh_ty();
+            let site = self.capture_lexical_site(Some(expr));
+            self.env
+                .register_pending_late_method(super::env::PendingLateMethod {
+                    expr,
+                    receiver: *receiver,
+                    method_name,
+                    generic_args: *generic_args,
+                    arg_slots,
+                    result_ty,
+                    expected,
+                    site,
+                });
+            return ExprProp::new(result_ty, true);
+        }
+
+        self.resolve_method_call_with_receiver(
+            expr,
+            *receiver,
+            method_name,
+            *generic_args,
+            args,
+            receiver_prop,
+            expected,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resolve_method_call_with_receiver(
+        &mut self,
+        expr: ExprId,
+        receiver: ExprId,
+        method_name: IdentId<'db>,
+        generic_args: crate::hir_def::GenericArgListId<'db>,
+        args: &[HirCallArg<'db>],
+        receiver_prop: ExprProp<'db>,
+        expected: TyId<'db>,
+        mut method_arg_slots: Option<Vec<super::env::ArgSlot>>,
+        existing_result_ty: Option<TyId<'db>>,
+    ) -> ExprProp<'db> {
+        let call_span = expr.span(self.body()).into_method_call_expr();
+        let receiver = &receiver;
+        let generic_args = &generic_args;
+
         // An open string literal is an inline `String` or a `DynString`, and a
         // call on it means one thing whichever it is: a trait method is that
         // trait's method on the literal, as `Trait::method(literal, ..)`; a
@@ -4865,7 +5402,6 @@ impl<'db> TyChecker<'db> {
             }
         }
         let mut literal_trait = None;
-        let mut method_arg_slots: Option<Vec<super::env::ArgSlot>> = None;
         let method_span: DynLazySpan<'db> = call_span.clone().method_name().into();
         match self.string_receiver_choice(receiver_prop.ty, method_name) {
             StringReceiver::NotLiteral => {}
@@ -4917,7 +5453,13 @@ impl<'db> TyChecker<'db> {
                         })
                     })
                     .collect();
-                let arg_slots = self.prepare_method_arg_slots(expr, args, &candidates, &[]);
+                let arg_slots = match method_arg_slots.take() {
+                    Some(mut slots) => {
+                        self.refine_arg_slots(args, &mut slots, &candidates, &[]);
+                        slots
+                    }
+                    None => self.prepare_method_arg_slots(expr, args, &candidates, &[]),
+                };
                 match self.defer_pending_method(
                     expr,
                     receiver_prop.ty,
@@ -4927,6 +5469,7 @@ impl<'db> TyChecker<'db> {
                     arg_slots,
                     method_span.clone(),
                     true,
+                    existing_result_ty,
                 ) {
                     Ok(deferred) => return deferred,
                     Err(reused_slots) => {
@@ -5096,7 +5639,11 @@ impl<'db> TyChecker<'db> {
                         if params.len() != args.len() + 1 {
                             return false;
                         }
-                        if method_arg_slots.is_none() {
+                        if let Some(slots) = method_arg_slots.as_mut() {
+                            let mut extra = Self::known_methods_for_filter(known);
+                            extra.push(method);
+                            self.refine_arg_slots(args, slots, &[], &extra);
+                        } else {
                             let mut extra = Self::known_methods_for_filter(known);
                             extra.push(method);
                             method_arg_slots =
@@ -5137,6 +5684,7 @@ impl<'db> TyChecker<'db> {
                         args,
                         method_arg_slots,
                         call_span.method_name().into(),
+                        existing_result_ty,
                     );
                 }
                 Err(MethodSelectionError::NotFound)
@@ -6487,9 +7035,45 @@ impl<'db> TyChecker<'db> {
 
         let lhs_ty = self.fresh_ty();
         let typed_lhs = self.check_expr(*lhs, lhs_ty);
+        let lhs_place_ty = typed_lhs.ty;
+
+        if lhs_place_ty.has_invalid(self.db) {
+            self.consume_access(*lhs);
+            return ExprProp::invalid(self.db);
+        }
+
+        let folded_lhs = lhs_place_ty.fold_with(self.db, &mut self.table);
+        if let TyData::TyVar(var) = folded_lhs.data(self.db)
+            && !matches!(var.sort, TyVarSort::String { .. })
+        {
+            let result_ty = self.fresh_ty();
+            let site = self.capture_lexical_site(Some(expr));
+            self.env.register_pending_field(super::env::PendingField {
+                expr,
+                lhs: *lhs,
+                field: *field,
+                result_ty,
+                site,
+            });
+            return ExprProp::new(result_ty, typed_lhs.is_mut);
+        }
+
+        self.finish_field_access(expr, *lhs, *field, typed_lhs)
+    }
+
+    pub(super) fn finish_field_access(
+        &mut self,
+        expr: ExprId,
+        lhs: ExprId,
+        field: FieldIndex<'db>,
+        typed_lhs: ExprProp<'db>,
+    ) -> ExprProp<'db> {
+        let lhs = &lhs;
+        let field = &field;
         // The base is a place, possibly a projection's result.
         self.consume_access(*lhs);
-        let lhs_place_ty = typed_lhs.ty;
+        let lhs_place_ty = typed_lhs.ty.fold_with(self.db, &mut self.table);
+        let lhs_place_ty = self.normalize_ty(lhs_place_ty);
 
         if lhs_place_ty.has_invalid(self.db) {
             return ExprProp::invalid(self.db);
@@ -6982,12 +7566,31 @@ impl<'db> TyChecker<'db> {
         }
     }
 
-    fn check_assign(&mut self, _expr: ExprId, expr_data: &Expr<'db>) -> ExprProp<'db> {
+    fn check_assign(&mut self, expr: ExprId, expr_data: &Expr<'db>) -> ExprProp<'db> {
         let Expr::Assign(lhs, rhs) = expr_data else {
             unreachable!()
         };
 
         let mut typed_lhs = self.check_expr_unknown(*lhs);
+        if self.env.has_pending_expr(*lhs) {
+            let mut rhs_prop = self.check_expr(*rhs, typed_lhs.ty);
+            rhs_prop.ty = self.unify_ty(
+                Typeable::Expr(*rhs, rhs_prop.clone()),
+                rhs_prop.ty,
+                typed_lhs.ty,
+            );
+            let unit_ty = TyId::unit(self.db);
+            let site = self.capture_lexical_site(Some(expr));
+            self.env
+                .register_pending_mut_demand(super::env::PendingMutDemand {
+                    expr,
+                    target: *lhs,
+                    kind: super::env::MutDemandKind::Assign,
+                    result_ty: unit_ty,
+                    site,
+                });
+            return ExprProp::new(unit_ty, true);
+        }
         let mut_rejected = match self.select_mut_place(*lhs) {
             MutPlaceStatus::Selected => {
                 typed_lhs = self.env.typed_expr(*lhs).expect("selected place is typed");
@@ -7011,6 +7614,26 @@ impl<'db> TyChecker<'db> {
             self.check_assign_lhs(*lhs, &typed_lhs);
         }
 
+        ExprProp::new(TyId::unit(self.db), true)
+    }
+
+    pub(super) fn finish_assign_mut_demand(&mut self, lhs: ExprId) -> ExprProp<'db> {
+        let mut typed_lhs = self
+            .env
+            .typed_expr(lhs)
+            .unwrap_or_else(|| ExprProp::invalid(self.db));
+        let mut_rejected = match self.select_mut_place(lhs) {
+            MutPlaceStatus::Selected => {
+                typed_lhs = self.env.typed_expr(lhs).expect("selected place is typed");
+                false
+            }
+            MutPlaceStatus::Rejected => true,
+            MutPlaceStatus::NotElevatable => false,
+        };
+        self.consume_access(lhs);
+        if !mut_rejected {
+            self.check_assign_lhs(lhs, &typed_lhs);
+        }
         ExprProp::new(TyId::unit(self.db), true)
     }
 

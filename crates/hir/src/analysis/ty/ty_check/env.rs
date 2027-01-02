@@ -1472,22 +1472,26 @@ impl<'db> TyCheckEnv<'db> {
     }
 
     fn prescan_unchecked_arg_captures(&mut self, def: ClosureDef<'db>) {
-        let unchecked: Vec<(ExprId, VarNodeId)> = self
-            .scheduler
-            .iter_tasks()
-            .filter_map(|task| match task {
-                super::scheduler::ScheduledTask::Method(pending) => Some(pending),
-                _ => None,
-            })
-            .flat_map(|pending| pending.arg_slots.iter())
-            .filter_map(|slot| match *slot {
-                ArgSlot::Unchecked { expr, site, .. } => {
-                    let site = self.lexical_site(site);
-                    (site.closure_region.closure() == Some(def)).then_some((expr, site.var_node))
+        let mut unchecked: Vec<(ExprId, VarNodeId)> = Vec::new();
+        for task in self.scheduler.iter_tasks() {
+            let slots: &[ArgSlot] = match task {
+                super::scheduler::ScheduledTask::Method(pending) => &pending.arg_slots,
+                super::scheduler::ScheduledTask::LateMethod(pending) => &pending.arg_slots,
+                super::scheduler::ScheduledTask::ValueCall(pending) => &pending.arg_slots,
+                super::scheduler::ScheduledTask::Index(pending) => {
+                    std::slice::from_ref(&pending.rhs_slot)
                 }
-                ArgSlot::Checked { .. } => None,
-            })
-            .collect();
+                _ => continue,
+            };
+            for slot in slots {
+                if let ArgSlot::Unchecked { expr, site, .. } = *slot {
+                    let site = self.lexical_site(site);
+                    if site.closure_region.closure() == Some(def) {
+                        unchecked.push((expr, site.var_node));
+                    }
+                }
+            }
+        }
         let mut found = Vec::new();
         for (expr, var_node) in unchecked {
             let mut shadowed = Vec::new();
@@ -2359,6 +2363,86 @@ impl<'db> TyCheckEnv<'db> {
         self.scheduler.wake_closure(closure_expr);
     }
 
+    pub(super) fn has_pending_expr(&self, expr: ExprId) -> bool {
+        self.scheduler.has_pending_expr(expr)
+    }
+
+    pub(super) fn expr_producer(&self, expr: ExprId) -> Option<super::scheduler::TaskId> {
+        self.scheduler.expr_producer(expr)
+    }
+
+    pub(super) fn register_pending_index(
+        &mut self,
+        pending: PendingIndex<'db>,
+    ) -> super::scheduler::TaskId {
+        self.scheduler
+            .push(super::scheduler::ScheduledTask::Index(pending))
+    }
+
+    pub(super) fn register_pending_field(
+        &mut self,
+        pending: PendingField<'db>,
+    ) -> super::scheduler::TaskId {
+        self.scheduler
+            .push(super::scheduler::ScheduledTask::Field(pending))
+    }
+
+    pub(super) fn register_pending_late_method(
+        &mut self,
+        pending: PendingLateMethod<'db>,
+    ) -> super::scheduler::TaskId {
+        self.scheduler
+            .push(super::scheduler::ScheduledTask::LateMethod(pending))
+    }
+
+    pub(super) fn register_pending_value_call(
+        &mut self,
+        pending: PendingValueCall<'db>,
+    ) -> super::scheduler::TaskId {
+        self.scheduler
+            .push(super::scheduler::ScheduledTask::ValueCall(pending))
+    }
+
+    pub(super) fn register_pending_try(
+        &mut self,
+        pending: PendingTry<'db>,
+    ) -> super::scheduler::TaskId {
+        self.scheduler
+            .push(super::scheduler::ScheduledTask::Try(pending))
+    }
+
+    pub(super) fn register_pending_binary(
+        &mut self,
+        pending: PendingBinary<'db>,
+    ) -> super::scheduler::TaskId {
+        self.scheduler
+            .push(super::scheduler::ScheduledTask::Binary(pending))
+    }
+
+    pub(super) fn register_pending_unary(
+        &mut self,
+        pending: PendingUnary<'db>,
+    ) -> super::scheduler::TaskId {
+        self.scheduler
+            .push(super::scheduler::ScheduledTask::Unary(pending))
+    }
+
+    pub(super) fn register_pending_cast(
+        &mut self,
+        pending: PendingCast<'db>,
+    ) -> super::scheduler::TaskId {
+        self.scheduler
+            .push(super::scheduler::ScheduledTask::Cast(pending))
+    }
+
+    pub(super) fn register_pending_mut_demand(
+        &mut self,
+        pending: PendingMutDemand<'db>,
+    ) -> super::scheduler::TaskId {
+        self.scheduler
+            .push(super::scheduler::ScheduledTask::MutDemand(pending))
+    }
+
     pub(super) fn pop_ready_in(
         &mut self,
         closure: Option<ClosureDef<'db>>,
@@ -2367,15 +2451,12 @@ impl<'db> TyCheckEnv<'db> {
         super::scheduler::ScheduledTask<'db>,
     )> {
         let sites = &self.lexical_sites;
-        self.scheduler.pop_ready(|task| match (closure, task) {
-            (None, _) => true,
-            (Some(def), super::scheduler::ScheduledTask::Method(pending)) => {
-                sites[pending.site.0 as usize].closure_region.closure() == Some(def)
-            }
-            (Some(def), super::scheduler::ScheduledTask::Effects(pending)) => {
-                sites[pending.site.0 as usize].closure_region.closure() == Some(def)
-            }
-            (Some(_), _) => true,
+        self.scheduler.pop_ready(|task| match closure {
+            None => true,
+            Some(def) => match task.site() {
+                Some(site) => sites[site.0 as usize].closure_region.closure() == Some(def),
+                None => true,
+            },
         })
     }
 
@@ -2414,10 +2495,10 @@ impl<'db> TyCheckEnv<'db> {
         }
     }
 
-    /// Whether a method call in `closure`'s body waits to resolve.
-    pub(super) fn has_pending_method_in(&self, closure: ClosureDef<'db>) -> bool {
+    /// Whether a method call or deferred consumer in `closure`'s body waits to resolve.
+    pub(super) fn has_pending_work_in(&self, closure: ClosureDef<'db>) -> bool {
         self.scheduler
-            .has_pending_method_in(closure, |site| self.site_closure(site))
+            .has_pending_work_in(closure, |site| self.site_closure(site))
     }
 
     pub(super) fn register_pending_negation(
@@ -3785,6 +3866,97 @@ pub(super) struct PendingMethodCandidate<'db> {
 pub(super) struct PendingNegation {
     pub expr: ExprId,
     pub inner: ExprId,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingIndex<'db> {
+    pub expr: ExprId,
+    pub lhs: ExprId,
+    pub rhs: ExprId,
+    pub rhs_slot: ArgSlot,
+    pub result_ty: TyId<'db>,
+    pub site: SiteId,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingField<'db> {
+    pub expr: ExprId,
+    pub lhs: ExprId,
+    pub field: crate::hir_def::FieldIndex<'db>,
+    pub result_ty: TyId<'db>,
+    pub site: SiteId,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingLateMethod<'db> {
+    pub expr: ExprId,
+    pub receiver: ExprId,
+    pub method_name: IdentId<'db>,
+    pub generic_args: crate::hir_def::GenericArgListId<'db>,
+    pub arg_slots: Vec<ArgSlot>,
+    pub result_ty: TyId<'db>,
+    pub expected: TyId<'db>,
+    pub site: SiteId,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingValueCall<'db> {
+    pub expr: ExprId,
+    pub callee: ExprId,
+    pub arg_slots: Vec<ArgSlot>,
+    pub result_ty: TyId<'db>,
+    pub site: SiteId,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingTry<'db> {
+    pub expr: ExprId,
+    pub inner: ExprId,
+    pub result_ty: TyId<'db>,
+    pub site: SiteId,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingBinary<'db> {
+    pub expr: ExprId,
+    pub lhs: ExprId,
+    pub rhs: ExprId,
+    pub op: crate::hir_def::BinOp,
+    pub result_ty: TyId<'db>,
+    pub site: SiteId,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingUnary<'db> {
+    pub expr: ExprId,
+    pub inner: ExprId,
+    pub op: crate::hir_def::UnOp,
+    pub result_ty: TyId<'db>,
+    pub site: SiteId,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingCast<'db> {
+    pub expr: ExprId,
+    pub inner: ExprId,
+    pub target_ty: TyId<'db>,
+    pub result_ty: TyId<'db>,
+    pub site: SiteId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MutDemandKind {
+    Borrow,
+    Assign,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingMutDemand<'db> {
+    pub expr: ExprId,
+    pub target: ExprId,
+    pub kind: MutDemandKind,
+    pub result_ty: TyId<'db>,
+    pub site: SiteId,
 }
 
 #[allow(dead_code)]

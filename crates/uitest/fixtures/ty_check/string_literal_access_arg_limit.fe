@@ -1,15 +1,15 @@
-// A call whose method name several traits give is deferred as for a receiver
-// of a known type, and an argument that passes an access (`ref` or `mut`) is
-// not typed as one before the call resolves: the limit of deferred calls.
+// The default receiver selects an owned argument. Only the DynString
+// implementation accepts the explicit access. A deferred call must check
+// the parameter mode of the selected implementation.
 use core::abi::DynString
 trait R1 {
-    fn rr(self, _ x: ref u8) -> u8
+    fn rr(self, _ x: own u8) -> u8
 }
 trait R2 {
     fn rr(self, _ x: ref u8) -> u8
 }
 impl<const N: usize> R1 for String<N> {
-    fn rr(self, _ x: ref u8) -> u8 {
+    fn rr(self, _ x: own u8) -> u8 {
         x + 1
     }
 }
@@ -19,14 +19,14 @@ impl R2 for DynString {
     }
 }
 trait B1 {
-    fn bm(self, _ c: mut u8)
+    fn bm(self, _ c: own u8)
 }
 trait B2 {
     fn bm(self, _ c: mut u8)
 }
 impl<const N: usize> B1 for String<N> {
-    fn bm(self, _ c: mut u8) {
-        c += 1
+    fn bm(self, _ c: own u8) {
+        let incremented = c + 1
     }
 }
 impl B2 for DynString {
