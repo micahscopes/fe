@@ -3,30 +3,6 @@ source: crates/uitest/tests/ty_check.rs
 expression: diags
 input_file: fixtures/ty_check/string_literal_deferred_limits.fe
 ---
-error[8-0014]: type must be known
-   ┌─ string_literal_deferred_limits.fe:61:17
-   │
-61 │     "ab".ap(|x| x + 10)
-   │                 ^ type must be known here
-
-error[8-0031]: type annotation is needed
-   ┌─ string_literal_deferred_limits.fe:61:17
-   │
-61 │     "ab".ap(|x| x + 10)
-   │                 ^
-   │                 │
-   │                 type annotation is needed
-   │                 consider giving `: Type` here
-
-error[8-0031]: type annotation is needed
-   ┌─ string_literal_deferred_limits.fe:61:21
-   │
-61 │     "ab".ap(|x| x + 10)
-   │                     ^^
-   │                     │
-   │                     type annotation is needed
-   │                     no default type is provided for an integer type. consider giving integer type
-
 error[8-0031]: type annotation is needed
    ┌─ string_literal_deferred_limits.fe:64:10
    │

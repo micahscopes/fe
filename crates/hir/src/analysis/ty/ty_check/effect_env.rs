@@ -200,42 +200,95 @@ impl<'db> EffectFrame<'db> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) struct EffectFrameNodeId(pub(super) u32);
+
+#[derive(Debug, Clone)]
+pub(super) struct EffectFrameNode<'db> {
+    pub(super) parent: Option<EffectFrameNodeId>,
+    pub(super) frame: EffectFrame<'db>,
+}
+
 #[derive(Clone)]
 pub struct EffectEnv<'db> {
     frames: Vec<EffectFrame<'db>>,
+    cached_nodes: Vec<Option<EffectFrameNodeId>>,
 }
 
 impl<'db> EffectEnv<'db> {
     pub fn new() -> Self {
         Self {
             frames: vec![EffectFrame::default()],
+            cached_nodes: vec![None],
         }
     }
 
     pub fn push_frame(&mut self) {
         self.frames.push(EffectFrame::default());
+        self.cached_nodes.push(None);
     }
 
     pub fn pop_frame(&mut self) {
         if self.frames.len() > 1 {
             self.frames.pop();
+            self.cached_nodes.pop();
         }
     }
 
-    /// The frames of the `with` blocks being checked, innermost last.
-    pub fn with_frames(&self) -> Vec<EffectFrame<'db>> {
-        self.frames[1..].to_vec()
+    /// Captures the active `with` frames into the persistent arena, sealing
+    /// only frames mutated since the previous capture so sibling deferred
+    /// calls share nodes in O(1).
+    pub(super) fn capture_with_frames(
+        &mut self,
+        arena: &mut Vec<EffectFrameNode<'db>>,
+    ) -> Option<EffectFrameNodeId> {
+        let mut parent = None;
+        for i in 1..self.frames.len() {
+            let id = match self.cached_nodes[i] {
+                Some(id) => id,
+                None => {
+                    let id = EffectFrameNodeId(
+                        u32::try_from(arena.len()).expect("effect frame arena overflow"),
+                    );
+                    arena.push(EffectFrameNode {
+                        parent,
+                        frame: self.frames[i].clone(),
+                    });
+                    self.cached_nodes[i] = Some(id);
+                    id
+                }
+            };
+            parent = Some(id);
+        }
+        parent
     }
 
-    /// Reopens `frames`, which `with_frames` took, over the outermost frame,
+    /// Reopens the `with` frame chain ending at `top` over the outermost frame,
     /// to resolve a call deferred from under them.
-    pub fn reopen_with_frames(&mut self, frames: Vec<EffectFrame<'db>>) {
+    pub(super) fn reopen_frame_chain(
+        &mut self,
+        arena: &[EffectFrameNode<'db>],
+        mut top: Option<EffectFrameNodeId>,
+    ) {
         debug_assert_eq!(self.frames.len(), 1, "no `with` block is open");
-        self.frames.extend(frames);
+        let mut chain = SmallVec::<[EffectFrameNodeId; 4]>::new();
+        while let Some(id) = top {
+            chain.push(id);
+            top = arena[id.0 as usize].parent;
+        }
+        for id in chain.into_iter().rev() {
+            self.frames.push(arena[id.0 as usize].frame.clone());
+            self.cached_nodes.push(Some(id));
+        }
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
     }
 
     pub fn close_with_frames(&mut self) {
         self.frames.truncate(1);
+        self.cached_nodes.truncate(1);
     }
 
     /// Adds `forwarder` to the outermost frame: an effect of the whole body
@@ -256,6 +309,10 @@ impl<'db> EffectEnv<'db> {
     }
 
     fn current_frame_mut(&mut self) -> &mut EffectFrame<'db> {
+        *self
+            .cached_nodes
+            .last_mut()
+            .expect("effect env must have at least one frame") = None;
         self.frames
             .last_mut()
             .expect("effect env must have at least one frame")

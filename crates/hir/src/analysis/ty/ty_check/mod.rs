@@ -38,7 +38,7 @@ use crate::analysis::ty::provider::{ProviderKind, provider_semantics};
 use crate::analysis::ty::shape::{Shape, maybe_mut_kind, view_param_misuse};
 use crate::analysis::ty::trait_lower::lower_impl_trait;
 use crate::analysis::ty::trait_resolution::constraint::{
-    PredicateSource, collect_func_decl_constraint_pairs,
+    PredicateSource, collect_func_decl_constraint_pairs, collect_func_decl_constraints,
 };
 use crate::analysis::ty::visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_ty};
 use crate::hir_def::{
@@ -60,7 +60,7 @@ use crate::{
     },
     visitor::{Visitor, VisitorCtxt, walk_expr, walk_pat, walk_stmt},
 };
-use callable::{CallGenericArgPhase, CallGenericArgUnifyError, unify_explicit_call_generic_args};
+use callable::CallGenericArgUnifyError;
 pub use callable::{
     CallParam, Callable, EffectArgProvider, EffectProviderProvenance, EffectProviderSpecialization,
 };
@@ -73,6 +73,7 @@ pub use env::{
 };
 use env::{ProvidedEffect, TyCheckEnv, func_param_bindings, func_row_components};
 pub(super) use expr::TraitOps;
+use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 pub use owner::BodyOwner;
 pub use owner::EffectParamOwner;
@@ -85,7 +86,7 @@ use salsa::SalsaValue;
 use crate::analysis::place::{
     Place, PlaceBase, PlaceProjection, is_grant_place_expr, is_pointer_place_expr,
 };
-use crate::core::semantic::ProviderSource;
+use crate::core::semantic::{ProviderSource, param_env};
 
 use super::{
     adt_def::ConcreteTypeView,
@@ -104,9 +105,9 @@ use super::{
     instantiate_trait_self,
     trait_def::{TraitInstId, selected_assoc_const_body_template},
     trait_resolution::{
-        CanonicalGoalQuery, FamilyGoalError, GoalSatisfiability, PredicateListId, TraitSolveCx,
-        WellFormedness, check_goals_wf, check_trait_requirements_without_self, check_ty_wf,
-        check_written_type_wf,
+        CanonicalGoalQuery, FamilyGoalError, GoalSatisfiability, PendingReason, PredicateListId,
+        TraitSolveCx, WellFormedness, check_goals_wf, check_trait_inst_wf,
+        check_trait_requirements_without_self, check_ty_wf, check_written_type_wf,
         constraint::{AssocItemPathRes, resolve_assoc_item_path},
         explicit_trait_ty_arg_count, goal_query_has_no_distinct_solution,
         is_goal_query_satisfiable, is_goal_satisfiable,
@@ -128,16 +129,16 @@ use crate::analysis::semantic::{
     EffectProviderSubst, EvalFailure, EvalOutcome, GenericSubst, ImplEnv, Overflow,
     RuntimeSizeError, SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticDiagnosticId,
     SemanticInstance, SemanticInstanceKey, UnaryOp, const_computation_for_instance,
-    describe_const_computation, eval_body_owner_const, eval_const_instance,
+    describe_const_computation, eval_body_owner_const, eval_const_instance, int_const,
     reify_runtime_const_for_ty, runtime_size_bytes_with_source,
 };
-use crate::analysis::ty::ty_def::{ClosureDef, ClosureTy, TyBase, TyData};
+use crate::analysis::ty::ty_def::{ClosureDef, ClosureTy, PrimTy, TyBase, TyData};
 use crate::analysis::ty::{
     closure::{CallableTrait, CallableValue},
     const_ty::{
         CallableInputOrigin, ConstBodyLowering, ConstTyData, ConstTyId, LoweringContext,
-        const_body_assumptions, invalid_cause_from_eval_failure, origin_expr_for_const_eval_diag,
-        root_ctfe_error,
+        const_body_assumptions, const_ty_from_sem_const, invalid_cause_from_eval_failure,
+        origin_expr_for_const_eval_diag, root_ctfe_error,
     },
     normalize::{normalize_ty, normalize_with_trait_evidence},
     pattern_ir::{
@@ -2156,6 +2157,693 @@ struct CandidateFit<'db> {
     keeps_literal_defaults: bool,
     /// The candidate's return type, if the receiver and arguments fix it.
     ret_ty: Option<TyId<'db>>,
+    /// Per-argument entailed context from this candidate (rigid, no trial vars).
+    arg_contexts: Vec<Option<env::EntailedArgContext<'db>>>,
+}
+
+/// Aggregated result of probing all candidates of a call through
+/// [`TrialContext`]. Shared identically by immediate and deferred selection.
+struct CandidateSelection<'db> {
+    viable: Vec<env::PendingMethodCandidate<'db>>,
+    undecided_candidates: Vec<env::PendingMethodCandidate<'db>>,
+    blocked_live_candidates: Vec<env::PendingMethodCandidate<'db>>,
+    blocked: bool,
+    pending_spread: Option<crate::analysis::ty::trait_resolution::PendingReason>,
+    pending_dependency: Option<String>,
+    common_ret_ty: Option<TyId<'db>>,
+    common_arg_contexts: Vec<Option<env::EntailedArgContext<'db>>>,
+}
+
+pub(super) struct SavedLexicalSite<'db> {
+    env_saved: env::SavedLexicalEnv<'db>,
+    prev_expected: TyId<'db>,
+    prev_projection_shape: Option<Shape<'db>>,
+    prev_explicit_yields: bool,
+    prev_overflow: Overflow,
+}
+
+/// Read-only view of [`TyCheckEnv`] paired with a roll-backable
+/// [`UnificationTable`]. Rust's borrow checker statically forbids mutating
+/// `env`, `diags`, `callables`, `semantic_expr_lowering`, `deferred`,
+/// `closures`, or `consumed_accesses` inside a trial.
+pub(crate) struct TrialContext<'a, 'db> {
+    pub(crate) db: &'db dyn HirAnalysisDb,
+    pub(crate) env: &'a TyCheckEnv<'db>,
+    pub(crate) table: &'a mut UnificationTable<'db>,
+    pub(crate) pending_dependency: Option<String>,
+}
+
+struct TrialRollbackGuard<'a, 'db> {
+    table: &'a mut UnificationTable<'db>,
+    snapshot: Option<Snapshot<InPlace<InferenceKey<'db>>>>,
+}
+
+impl<'a, 'db> Drop for TrialRollbackGuard<'a, 'db> {
+    fn drop(&mut self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            self.table.rollback_to(snapshot);
+        }
+    }
+}
+
+impl<'a, 'db> TrialContext<'a, 'db> {
+    fn normalize_ty(&mut self, ty: TyId<'db>) -> TyId<'db> {
+        normalize_ty(
+            self.db,
+            ty.fold_with(self.db, self.table),
+            self.env.scope(),
+            self.env.assumptions(),
+        )
+    }
+
+    fn normalize_trait_goal(&mut self, goal: TraitInstId<'db>) -> TraitInstId<'db> {
+        let goal = goal.fold_with(self.db, self.table);
+        normalize_ty(self.db, goal, self.env.scope(), self.env.assumptions())
+    }
+
+    fn string_literal_byte_array_ty(&self, len_bytes: usize) -> TyId<'db> {
+        let u8_ty = TyId::new(self.db, TyData::TyBase(TyBase::Prim(PrimTy::U8)));
+        let len_ty = TyId::const_ty(
+            self.db,
+            const_ty_from_sem_const(
+                self.db,
+                int_const(
+                    self.db,
+                    TyId::new(self.db, TyData::TyBase(TyBase::Prim(PrimTy::Usize))),
+                    BigInt::from(len_bytes),
+                ),
+            ),
+        );
+        TyId::app(self.db, TyId::array(self.db, u8_ty), len_ty)
+    }
+
+    fn string_literal_should_use_byte_array(&mut self, expected: TyId<'db>) -> bool {
+        let expected = self.normalize_ty(expected);
+        let (base, args) = expected.decompose_ty_app(self.db);
+        base.is_array(self.db) && args.len() == 2 && args[0].as_prim(self.db) == Some(PrimTy::U8)
+    }
+
+    fn probe_method_types(&mut self, lhs: TyId<'db>, rhs: TyId<'db>) -> bool {
+        match self.table.probe_partial_match(lhs, rhs) {
+            Ok(()) => true,
+            Err(UnificationError::PendingDependency) => {
+                self.pending_dependency
+                    .get_or_insert_with(|| PendingReason::Input.message().into());
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn keeps_literal_defaults(&mut self, operands: impl IntoIterator<Item = TyId<'db>>) -> bool {
+        operands.into_iter().all(|operand| {
+            let TyData::TyVar(var) = operand.data(self.db) else {
+                return true;
+            };
+            let TyVarSort::String { fallback, .. } = var.sort else {
+                return true;
+            };
+            let operand = operand.fold_with(self.db, self.table);
+            match fallback {
+                StringFallback::Fixed => !operand.is_core_dyn_string(self.db),
+                StringFallback::Dynamic => !operand.is_string(self.db),
+            }
+        })
+    }
+
+    /// Pure mirror of `Callable::process_constraints` inference: unifies unique
+    /// complete trait solutions inside `self.table` without emitting
+    /// diagnostics or pushing deferred obligations.
+    fn process_callable_constraints(&mut self, callable: &Callable<'db>) {
+        let db = self.db;
+        if let Some(reason) =
+            crate::analysis::ty::trait_resolution::constraint::pending_callable_bound(
+                db,
+                callable.callable_def,
+            )
+        {
+            self.pending_dependency
+                .get_or_insert_with(|| reason.message().into());
+        }
+        let scope = self.env.scope();
+        let assumptions = self.env.assumptions();
+        let constraints = collect_func_decl_constraints(db, callable.callable_def, true);
+        let declared = constraints.instantiate_identity();
+        let instantiated = constraints.instantiate(db, callable.generic_args());
+        let definition_assumptions = match callable.callable_def {
+            CallableDef::Func(func) => param_env(db, func.into()),
+            CallableDef::VariantCtor(_) | CallableDef::StructCtor(_) => declared,
+        };
+        let definition_solve_cx = TraitSolveCx::new(db, callable.callable_def.scope())
+            .with_assumptions(definition_assumptions);
+        let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+
+        let mut pending_goals = Vec::new();
+        for (&constraint, &declared_constraint) in
+            instantiated.list(db).iter().zip(declared.list(db))
+        {
+            if check_trait_inst_wf(db, definition_solve_cx, declared_constraint).is_ill_formed() {
+                continue;
+            }
+            let constraint = constraint.at_mode(db, callable.mode());
+            let constraint = callable.normalize_with_trait_evidence(db, constraint);
+            let constraint = self.normalize_trait_goal(constraint);
+            if collect_flags(db, constraint).contains(TyFlags::HAS_INVALID) {
+                continue;
+            }
+            pending_goals.push(constraint);
+        }
+
+        let mut progressed = true;
+        while progressed && !pending_goals.is_empty() {
+            progressed = false;
+            for goal in std::mem::take(&mut pending_goals) {
+                let goal = self.normalize_trait_goal(goal);
+                if collect_flags(db, goal).contains(TyFlags::HAS_INVALID) {
+                    continue;
+                }
+                if let Some(reason) = crate::analysis::ty::visitor::pending_reason(db, goal) {
+                    self.pending_dependency
+                        .get_or_insert_with(|| reason.message().into());
+                }
+                let query = CanonicalGoalQuery::new(db, goal, assumptions);
+                match is_goal_query_satisfiable(db, solve_cx, &query) {
+                    GoalSatisfiability::Satisfied(solution) => {
+                        let self_ty = goal.self_ty(db);
+                        if self_ty.has_var(db)
+                            && !(CallableTrait::of(db, goal.def(db)).is_some()
+                                && CallableValue::of(db, self_ty).is_some())
+                        {
+                            pending_goals.push(goal);
+                            continue;
+                        }
+                        let solved = query.extract_solution(self.table, solution).inst;
+                        if self.table.unify(goal, solved).is_ok()
+                            && self.normalize_trait_goal(goal) != goal
+                        {
+                            progressed = true;
+                        }
+                    }
+                    GoalSatisfiability::NeedsConfirmation {
+                        solutions: ambiguous,
+                        completion,
+                    } => {
+                        let first_projected = ambiguous.first().map(|solution| {
+                            (
+                                Canonical::new(db, solution.value.inst),
+                                solution.refinements,
+                            )
+                        });
+                        let fallback_proved_complete = completion.hit_root_answer_limit()
+                            && first_projected.is_some_and(|first_projected| {
+                                ambiguous.iter().all(|solution| {
+                                    (
+                                        Canonical::new(db, solution.value.inst),
+                                        solution.refinements,
+                                    ) == first_projected
+                                }) && goal_query_has_no_distinct_solution(
+                                    db,
+                                    solve_cx,
+                                    &query,
+                                    first_projected,
+                                )
+                            });
+                        let mut seen = FxHashSet::default();
+                        let candidates: Vec<_> = ambiguous
+                            .into_iter()
+                            .filter(|answer| {
+                                seen.insert((
+                                    Canonical::new(db, answer.value.inst),
+                                    answer.refinements,
+                                ))
+                            })
+                            .collect();
+                        if let [answer] = candidates.as_slice()
+                            && (completion.is_saturated() || fallback_proved_complete)
+                            && !goal.self_ty(db).has_var(db)
+                        {
+                            let snap = self.table.snapshot();
+                            let solution = query.extract_solution(self.table, *answer).inst;
+                            if self.table.unify(goal, solution).is_ok() {
+                                self.table.commit(snap);
+                                if self.normalize_trait_goal(goal) != goal {
+                                    progressed = true;
+                                }
+                            } else {
+                                self.table.rollback_to(snap);
+                            }
+                        } else {
+                            pending_goals.push(goal);
+                        }
+                    }
+                    GoalSatisfiability::PendingDependency(reason) => {
+                        self.pending_dependency
+                            .get_or_insert_with(|| reason.message().into());
+                    }
+                    GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid => {}
+                }
+            }
+        }
+    }
+
+    /// Read-only binding/const type lookup for an `Unchecked` `NeedsTypeValueHint`
+    /// path argument when probing a non-`TypeVal` parameter.
+    fn pure_unchecked_arg_ty(
+        &mut self,
+        expr: ExprId,
+        site: env::SiteId,
+        param: TyId<'db>,
+        need: env::ContextNeed,
+    ) -> Option<TyId<'db>> {
+        let db = self.db;
+        let body = self.env.body();
+        match need {
+            env::ContextNeed::NeedsLiteralBytesHint => {
+                if self.string_literal_should_use_byte_array(param)
+                    && let Partial::Present(Expr::Lit(LitKind::String(string_id))) =
+                        expr.data(db, body)
+                {
+                    return Some(self.string_literal_byte_array_ty(string_id.len_bytes(db)));
+                }
+                if let Partial::Present(Expr::Lit(LitKind::String(string_id))) = expr.data(db, body)
+                {
+                    let min_len = string_id.len_bytes(db);
+                    let fallback = if min_len <= MAX_INLINE_STRING_BYTES {
+                        StringFallback::Fixed
+                    } else {
+                        StringFallback::Dynamic
+                    };
+                    return Some(
+                        self.table
+                            .new_var(TyVarSort::String { min_len, fallback }, &Kind::Star),
+                    );
+                }
+                None
+            }
+            env::ContextNeed::NeedsTypeValueHint => {
+                if param.is_type_val(db).is_some() {
+                    return None;
+                }
+                let Partial::Present(Expr::Path(Partial::Present(path))) = expr.data(db, body)
+                else {
+                    return None;
+                };
+                if path.is_bare_ident(db) {
+                    let ident = path.ident(db).to_opt()?;
+                    let ref_frame = path.local_quote_origin(db).map(|o| o.frame_id);
+                    let var_node = self.env.lexical_site(site).var_node;
+                    if let Some(binding) = self.env.lookup_var_at_node(var_node, ident, ref_frame) {
+                        return Some(self.normalize_ty(self.env.lookup_binding_ty(&binding)));
+                    }
+                    None
+                } else {
+                    match crate::analysis::name_resolution::resolve_path(
+                        db,
+                        *path,
+                        self.env.scope(),
+                        self.env.assumptions(),
+                        true,
+                    )
+                    .ok()?
+                    {
+                        PathRes::Const(_, ty) => Some(self.normalize_ty(ty)),
+                        _ => None,
+                    }
+                }
+            }
+            env::ContextNeed::NeedsCallbackShape | env::ContextNeed::ContextIndependent => None,
+        }
+    }
+
+    /// Checks syntactic arity and explicit parameter annotations of an
+    /// `Unchecked` closure against `expectation` without elaborating the body.
+    fn check_unchecked_closure_compat(
+        &mut self,
+        expr: ExprId,
+        expectation: &env::ClosureExpectation<'db>,
+    ) -> Result<(), Viability> {
+        let db = self.db;
+        let body = self.env.body();
+        let Partial::Present(Expr::Closure { params, .. }) = expr.data(db, body) else {
+            return Ok(());
+        };
+        let params = params.data(db);
+        if params.len() != expectation.params.len() {
+            return Err(Viability::Incompatible);
+        }
+        for (param, expected_shape) in params.iter().zip(&expectation.params) {
+            let Some(hir_ty) = param.ty.to_opt() else {
+                continue;
+            };
+            let inner_hir_ty = match hir_ty.data(db) {
+                TypeKind::Mode(_, inner) => inner.to_opt(),
+                _ => Some(hir_ty),
+            };
+            let Some(inner_hir_ty) = inner_hir_ty else {
+                continue;
+            };
+            let given = lower_hir_ty(db, inner_hir_ty, self.env.scope(), self.env.assumptions());
+            if given.has_invalid(db) || given.has_var(db) {
+                continue;
+            }
+            let expected = self.normalize_ty(expected_shape.erased_ty(db));
+            if !self.probe_method_types(given, expected) {
+                return Err(
+                    if depends_on_type_inference(db, given)
+                        || depends_on_type_inference(db, expected)
+                    {
+                        Viability::Undecided
+                    } else {
+                        Viability::Incompatible
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Pure override filter probe used by `select_filtered_method`.
+    #[allow(clippy::too_many_arguments)]
+    fn probe_override(
+        &mut self,
+        receiver: ExprId,
+        generic_args: GenericArgListId<'db>,
+        args: &[crate::hir_def::CallArg<'db>],
+        arg_slots: &[env::ArgSlot],
+        expected: TyId<'db>,
+        method: Func<'db>,
+        method_span: DynLazySpan<'db>,
+    ) -> bool {
+        let db = self.db;
+        let params = method.arg_tys(db);
+        if params.len() != args.len() + 1 {
+            return false;
+        }
+        let def = CallableDef::Func(method);
+        let fresh = self
+            .table
+            .instantiate_with_fresh_vars(def.params(db).to_vec());
+        let func_ty = TyId::foldl(db, TyId::func(db, def), &fresh);
+        let Ok(mut callable) = Callable::new(db, func_ty, method_span, None) else {
+            return false;
+        };
+        if let Err(error) = callable::unify_explicit_call_generic_args_probe(
+            &mut callable,
+            db,
+            self.env,
+            self.table,
+            &mut self.pending_dependency,
+            generic_args,
+            |table, pending_dep, given, current| match table.probe_partial_match(given, *current) {
+                Ok(()) => true,
+                Err(UnificationError::PendingDependency) => {
+                    pending_dep.get_or_insert_with(|| PendingReason::Input.message().into());
+                    true
+                }
+                Err(_) => false,
+            },
+        ) {
+            return matches!(error, CallGenericArgUnifyError::InvalidArgument(error) if matches!(error.cause, InvalidCause::PendingDependency(..)));
+        }
+        if let Some(recv_prop) = self.env.typed_expr(receiver) {
+            let param = self.normalize_ty(params[0].instantiate(db, callable.generic_args()));
+            let given = self.normalize_ty(recv_prop.ty);
+            if !self.probe_method_types(given, param) {
+                return false;
+            }
+        }
+        for (slot, param) in arg_slots.iter().zip(&params[1..]) {
+            let param = self.normalize_ty(param.instantiate(db, callable.generic_args()));
+            match *slot {
+                env::ArgSlot::Checked { expr } => {
+                    if let Some(given) = self.env.typed_expr(expr) {
+                        let given = self.normalize_ty(given.ty);
+                        if !self.probe_method_types(given, param) {
+                            return false;
+                        }
+                    }
+                }
+                env::ArgSlot::Unchecked { expr, site, need } => {
+                    if need == env::ContextNeed::NeedsCallbackShape
+                        && let Some(expectation) = callable::closure_arg_expectation_in(
+                            db,
+                            self.table,
+                            self.env.scope(),
+                            self.env.assumptions(),
+                            &callable,
+                            param,
+                        )
+                        && self
+                            .check_unchecked_closure_compat(expr, &expectation)
+                            .is_err()
+                    {
+                        return false;
+                    }
+                    if let Some(given) = self.pure_unchecked_arg_ty(expr, site, param, need)
+                        && !self.probe_method_types(given, param)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        let ret = self.normalize_ty(callable.ret_ty(db));
+        self.probe_method_types(expected, ret)
+    }
+
+    /// Pure candidate viability probe used identically by immediate and
+    /// deferred candidate selection.
+    fn probe_method_candidate(
+        &mut self,
+        pending: &env::PendingMethod<'db>,
+        recv_ty: TyId<'db>,
+        expr_ty: TyId<'db>,
+        (receiver, generic_args, call_args): PendingCallParts<'db>,
+        candidate: env::PendingMethodCandidate<'db>,
+    ) -> CandidateFit<'db> {
+        let db = self.db;
+        let body = self.env.body();
+        let scope = self.env.scope();
+        let assumptions = self.env.assumptions();
+
+        let rejection = |lhs: TyId<'db>, rhs: TyId<'db>| {
+            if depends_on_type_inference(db, lhs) || depends_on_type_inference(db, rhs) {
+                Viability::Undecided
+            } else {
+                Viability::Incompatible
+            }
+        };
+        let mut undecided_generic_arg = false;
+        let mut keeps_literal_defaults = false;
+        let mut fixed_ret_ty = None;
+        let mut arg_contexts = vec![None; pending.arg_slots.len()];
+        let viability = (|| {
+            if candidate
+                .refinements
+                .is_some_and(|eqs| !eqs.apply(self.table))
+            {
+                return Viability::Incompatible;
+            }
+            let inst = candidate.inst;
+            let inst_self = self.table.instantiate_to_term(inst.self_ty(db));
+            if self.table.unify(inst_self, recv_ty).is_err() {
+                return rejection(inst_self, recv_ty);
+            }
+            if candidate.literal_self {
+                let goal = self.normalize_trait_goal(inst);
+                let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+                let query = CanonicalGoalQuery::new(db, goal, assumptions);
+                if matches!(
+                    is_goal_query_satisfiable(db, solve_cx, &query),
+                    GoalSatisfiability::UnSat(_)
+                ) {
+                    return Viability::Incompatible;
+                }
+            }
+
+            let Ok(func_ty) =
+                try_instantiate_trait_method(db, candidate.method, self.table, recv_ty, inst)
+            else {
+                return Viability::Incompatible;
+            };
+            let func_ty = self.table.instantiate_to_term(func_ty);
+            let Ok(mut callable) =
+                Callable::new(db, func_ty, receiver.span(body).into(), Some(inst))
+            else {
+                return Viability::Incompatible;
+            };
+
+            match callable::unify_explicit_call_generic_args_probe(
+                &mut callable,
+                db,
+                self.env,
+                self.table,
+                &mut self.pending_dependency,
+                generic_args,
+                |table, pending_dep, given, current| {
+                    let unifies = match table.probe_partial_match(given, *current) {
+                        Ok(()) => true,
+                        Err(UnificationError::PendingDependency) => {
+                            pending_dep
+                                .get_or_insert_with(|| PendingReason::Input.message().into());
+                            true
+                        }
+                        Err(_) => false,
+                    };
+                    undecided_generic_arg |= !unifies
+                        && (depends_on_type_inference(db, given)
+                            || depends_on_type_inference(db, *current));
+                    unifies
+                },
+            ) {
+                Ok(()) => {}
+                Err(CallGenericArgUnifyError::UnificationFailed) if undecided_generic_arg => {
+                    return Viability::Undecided;
+                }
+                Err(CallGenericArgUnifyError::InvalidArgument(error))
+                    if matches!(error.cause, InvalidCause::PendingDependency(..)) =>
+                {
+                    self.pending_dependency
+                        .get_or_insert_with(|| PendingReason::Input.message().into());
+                }
+                Err(CallGenericArgUnifyError::TooManyArgs { .. })
+                | Err(CallGenericArgUnifyError::UnificationFailed)
+                | Err(CallGenericArgUnifyError::InvalidArgument(_)) => {
+                    return Viability::Incompatible;
+                }
+            }
+
+            let (params, pending_spread) = match callable.params_resolving(db, |shape| {
+                normalize_ty(db, shape.fold_with(db, self.table), scope, assumptions)
+            }) {
+                Ok(params) => (params, None),
+                Err(callable::UnresolvedSpread { prefix, shape }) => {
+                    let Some(reason) = crate::analysis::ty::visitor::pending_reason(db, shape)
+                    else {
+                        return Viability::Incompatible;
+                    };
+                    (prefix, Some(reason))
+                }
+            };
+            let arity = call_args.len() + 1;
+            if params.len() > arity || (pending_spread.is_none() && params.len() != arity) {
+                return Viability::Incompatible;
+            }
+
+            let Some(receiver_prop) = self.env.typed_expr(receiver) else {
+                return Viability::Incompatible;
+            };
+            let mut literal_operands = Vec::with_capacity(arity);
+            literal_operands.push(receiver_prop.ty);
+            let recv_expected = self.normalize_ty(params[0].shape.erased_ty(db));
+            let recv_given = self.normalize_ty(receiver_prop.ty);
+            if !self.probe_method_types(recv_given, recv_expected) {
+                return rejection(recv_given, recv_expected);
+            }
+
+            for (idx, param) in params[1..].iter().enumerate() {
+                let slot = &pending.arg_slots[idx];
+                let expected = self.normalize_ty(param.shape.erased_ty(db));
+                match *slot {
+                    env::ArgSlot::Checked { expr } => {
+                        let Some(prop) = self.env.typed_expr(expr) else {
+                            return Viability::Incompatible;
+                        };
+                        literal_operands.push(prop.ty);
+                        let given = self.normalize_ty(prop.ty);
+                        if !self.probe_method_types(given, expected) {
+                            return rejection(given, expected);
+                        }
+                    }
+                    env::ArgSlot::Unchecked { expr, site, need } => match need {
+                        env::ContextNeed::NeedsCallbackShape => {
+                            if let Some(expectation) = callable::closure_arg_expectation_in(
+                                db,
+                                self.table,
+                                scope,
+                                assumptions,
+                                &callable,
+                                expected,
+                            ) {
+                                if let Err(v) =
+                                    self.check_unchecked_closure_compat(expr, &expectation)
+                                {
+                                    return v;
+                                }
+                                let rigid_params = expectation
+                                    .params
+                                    .iter()
+                                    .all(|p| !p.erased_ty(db).has_var(db));
+                                let rigid_ret = expectation.ret.is_none_or(|r| !r.has_var(db));
+                                if rigid_params && rigid_ret {
+                                    arg_contexts[idx] =
+                                        Some(env::EntailedArgContext::Callback(expectation));
+                                }
+                            }
+                        }
+                        env::ContextNeed::NeedsLiteralBytesHint => {
+                            if let Some(given) =
+                                self.pure_unchecked_arg_ty(expr, site, expected, need)
+                            {
+                                literal_operands.push(given);
+                                if !self.probe_method_types(given, expected) {
+                                    return rejection(given, expected);
+                                }
+                                if self.string_literal_should_use_byte_array(expected)
+                                    && !given.has_var(db)
+                                {
+                                    arg_contexts[idx] =
+                                        Some(env::EntailedArgContext::LiteralBytes(given));
+                                }
+                            }
+                        }
+                        env::ContextNeed::NeedsTypeValueHint => {
+                            if expected.is_type_val(db).is_some() {
+                                if !expected.has_var(db) {
+                                    arg_contexts[idx] =
+                                        Some(env::EntailedArgContext::TypeValue(expected));
+                                }
+                            } else if let Some(given) =
+                                self.pure_unchecked_arg_ty(expr, site, expected, need)
+                            {
+                                literal_operands.push(given);
+                                if !self.probe_method_types(given, expected) {
+                                    return rejection(given, expected);
+                                }
+                            }
+                        }
+                        env::ContextNeed::ContextIndependent => {}
+                    },
+                }
+            }
+
+            if pending_spread.is_none() {
+                keeps_literal_defaults = self.keeps_literal_defaults(literal_operands);
+                self.process_callable_constraints(&callable);
+            }
+
+            let ret_ty = self.normalize_ty(callable.ret_ty(db));
+            fixed_ret_ty = (!ret_ty.has_var(db)).then_some(ret_ty);
+
+            match (self.probe_method_types(expr_ty, ret_ty), pending_spread) {
+                (true, Some(reason)) => Viability::PendingSpread(reason),
+                (false, Some(_)) => Viability::Incompatible,
+                (true, None) => Viability::Viable,
+                (false, None) => Viability::ReturnTypeMismatch,
+            }
+        })();
+        if let Some(reason) = candidate.pending {
+            self.pending_dependency
+                .get_or_insert_with(|| reason.message().into());
+        }
+        CandidateFit {
+            viability,
+            pending_dependency: self.pending_dependency.take(),
+            keeps_literal_defaults,
+            ret_ty: fixed_ret_ty,
+            arg_contexts,
+        }
+    }
 }
 
 /// Whether a projection or const computation in `ty` still waits on inference.
@@ -2778,6 +3466,63 @@ impl<'db> TyChecker<'db> {
         TyCheckerFinalizer::new(self).finish()
     }
 
+    /// Executes `f` inside a strictly read-only-`env` speculative trial with
+    /// guaranteed rollback of both type and kind unification tables on exit.
+    pub(crate) fn with_trial<R>(&mut self, f: impl FnOnce(&mut TrialContext<'_, 'db>) -> R) -> R {
+        let snapshot = self.table.snapshot();
+        let guard = TrialRollbackGuard {
+            table: &mut self.table,
+            snapshot: Some(snapshot),
+        };
+        let mut trial = TrialContext {
+            db: self.db,
+            env: &self.env,
+            table: guard.table,
+            pending_dependency: None,
+        };
+        let result = f(&mut trial);
+        let _ = trial;
+        drop(guard);
+        result
+    }
+
+    fn capture_lexical_site(&mut self, enclosing_expr: Option<ExprId>) -> env::SiteId {
+        let loop_target = self.env.current_loop();
+        let projection_shape = self.projection_shape.clone();
+        self.env.capture_lexical_site(
+            enclosing_expr,
+            self.expected,
+            projection_shape,
+            self.explicit_yields,
+            loop_target,
+            self.overflow,
+        )
+    }
+
+    fn enter_lexical_site(&mut self, site_id: env::SiteId) -> SavedLexicalSite<'db> {
+        let site = self.env.lexical_site(site_id);
+        let expected_return = site.expected_return;
+        let projection_shape = site.projection_shape.clone();
+        let explicit_yields = site.explicit_yields;
+        let overflow = site.overflow;
+        let env_saved = self.env.enter_lexical_site_env(site_id);
+        SavedLexicalSite {
+            env_saved,
+            prev_expected: std::mem::replace(&mut self.expected, expected_return),
+            prev_projection_shape: std::mem::replace(&mut self.projection_shape, projection_shape),
+            prev_explicit_yields: std::mem::replace(&mut self.explicit_yields, explicit_yields),
+            prev_overflow: std::mem::replace(&mut self.overflow, overflow),
+        }
+    }
+
+    pub(super) fn leave_lexical_site(&mut self, saved: SavedLexicalSite<'db>) {
+        self.overflow = saved.prev_overflow;
+        self.explicit_yields = saved.prev_explicit_yields;
+        self.projection_shape = saved.prev_projection_shape;
+        self.expected = saved.prev_expected;
+        self.env.leave_lexical_site_env(saved.env_saved);
+    }
+
     pub(crate) fn snapshot_state(&mut self) -> TyCheckerSnapshot<'db> {
         TyCheckerSnapshot {
             table: self.table.snapshot(),
@@ -3360,45 +4105,36 @@ impl<'db> TyChecker<'db> {
                         continue;
                     };
 
-                    let mut pending_dependency = None;
-                    let mut pending_spread = None;
-                    let viable: Vec<_> = pending
-                        .candidates
-                        .iter()
-                        .copied()
-                        .filter(|&candidate| {
-                            let fit =
-                                self.method_viability(&pending, recv_ty, expr_ty, parts, candidate);
-                            if let Viability::PendingSpread(reason) = fit.viability {
-                                pending_spread.get_or_insert(reason);
-                                return false;
-                            }
-                            if pending_dependency.is_none()
-                                && matches!(fit.viability, Viability::Viable)
-                            {
-                                pending_dependency = fit.pending_dependency;
-                            }
-                            !matches!(
-                                fit.viability,
-                                Viability::Incompatible | Viability::Undecided
-                            )
-                        })
-                        .collect();
-                    if let Some(reason) = pending_spread {
+                    let selection =
+                        self.select_pending_candidates(&pending, recv_ty, expr_ty, parts, false);
+                    if let Some(reason) = selection.pending_spread {
                         self.env.defer_for(reason);
                         continue;
                     }
-                    let viable = self.dedup_equivalent_pending_method_candidates(viable);
-                    if viable.len() > 1 {
+                    let mut all_viable = selection.viable;
+                    for candidate in selection
+                        .blocked_live_candidates
+                        .into_iter()
+                        .chain(selection.undecided_candidates)
+                    {
+                        if !all_viable.iter().any(|c| c.inst == candidate.inst) {
+                            all_viable.push(candidate);
+                        }
+                    }
+                    let all_viable = self.dedup_equivalent_pending_method_candidates(all_viable);
+                    if all_viable.len() > 1 {
                         if self.env.pending_dependency.is_none() {
-                            self.env.pending_dependency = pending_dependency;
+                            self.env.pending_dependency = selection.pending_dependency;
                         }
                         self.push_diag(BodyDiag::AmbiguousTrait {
                             primary: pending.span.clone(),
                             method_name: pending.method_name,
-                            traits: viable.into_iter().map(|candidate| candidate.inst).collect(),
+                            traits: all_viable
+                                .into_iter()
+                                .map(|candidate| candidate.inst)
+                                .collect(),
                         });
-                    } else if viable.is_empty()
+                    } else if all_viable.is_empty()
                         && !self
                             .diags
                             .iter()
@@ -3474,11 +4210,11 @@ impl<'db> TyChecker<'db> {
                         }
                     }
                     env::DeferredTask::Method(pending)
-                        if closure.is_some() && pending.site.closure != closure =>
+                        if closure.is_some() && self.env.site_closure(pending.site) != closure =>
                     {
                         self.env.register_pending_method(pending);
                     }
-                    env::DeferredTask::Method(pending) => {
+                    env::DeferredTask::Method(mut pending) => {
                         let Some(parts) = pending_call_parts(db, body, &self.env, pending.expr)
                         else {
                             continue;
@@ -3499,28 +4235,43 @@ impl<'db> TyChecker<'db> {
                             continue;
                         }
 
-                        let (viable, _) = self
-                            .viable_pending_candidates(&pending, recv_ty, expr_ty, parts, fallback);
-                        if let [candidate] = viable.as_slice() {
+                        let selection = self
+                            .select_pending_candidates(&pending, recv_ty, expr_ty, parts, fallback);
+                        if selection.blocked {
+                            self.env.register_pending_method(pending);
+                            continue;
+                        }
+                        if let [candidate] = selection.viable.as_slice() {
                             if self.env.callable_expr(pending.expr).is_none() {
-                                self.env.enter_call_site(&pending.site);
+                                let saved = self.enter_lexical_site(pending.site);
+                                let mut arg_slots = std::mem::take(&mut pending.arg_slots);
                                 self.resolve_pending_method(
                                     &pending,
+                                    &mut arg_slots,
                                     *candidate,
                                     recv_ty,
                                     expr_prop.ty,
                                     parts,
                                 );
-                                self.env.leave_call_site();
+                                self.leave_lexical_site(saved);
                             }
 
                             progressed = true;
                         } else {
+                            if let Some(ret_ty) = selection.common_ret_ty {
+                                let prev = expr_ty.fold_with(db, &mut self.table);
+                                if prev != ret_ty {
+                                    self.equate_ty(expr_prop.ty, ret_ty, pending.span.clone());
+                                    progressed = true;
+                                }
+                            }
+                            progressed |=
+                                self.commit_entailed_arg_contexts(&mut pending, &selection);
                             self.env.register_pending_method(pending);
                         }
                     }
                     env::DeferredTask::Effects(pending)
-                        if closure.is_some() && pending.site.closure != closure =>
+                        if closure.is_some() && self.env.site_closure(pending.site) != closure =>
                     {
                         self.env.register_pending_effects(pending);
                     }
@@ -3537,42 +4288,169 @@ impl<'db> TyChecker<'db> {
         }
     }
 
-    /// The candidates of the deferred call `pending` that fit its receiver
-    /// type `recv_ty` and its arguments: those that also fit its type
-    /// `expr_ty`, if any do. With `literal_defaults`, several candidates
-    /// narrow to those under which its open string literals take their
-    /// default types, as an operator's do. Also whether a candidate it
-    /// rejects is `Viability::Undecided`, so it may fit later.
-    fn viable_pending_candidates(
+    /// Single unified candidate selection routine used identically by
+    /// immediate (`defer_pending_method`), deferred (`resolve_pending`), and
+    /// final (`resolve_deferred`) passes. Never commits or exports common
+    /// facts while any rival is `Undecided` or `PendingSpread`.
+    fn select_pending_candidates(
         &mut self,
         pending: &env::PendingMethod<'db>,
         recv_ty: TyId<'db>,
         expr_ty: TyId<'db>,
         parts: PendingCallParts<'db>,
         literal_defaults: bool,
-    ) -> (Vec<env::PendingMethodCandidate<'db>>, bool) {
+    ) -> CandidateSelection<'db> {
         let mut undecided = false;
+        let mut pending_spread = None;
+        let mut pending_dependency = None;
+        let mut undecided_candidates = Vec::new();
         let mut strict = Vec::new();
         let mut soft = Vec::new();
+        let mut strict_fits = Vec::new();
+        let mut soft_fits = Vec::new();
         for &candidate in &pending.candidates {
-            let fit = self.method_viability(pending, recv_ty, expr_ty, parts, candidate);
-            let entry = (candidate, fit.keeps_literal_defaults || !literal_defaults);
+            let fit = self.with_trial(|trial| {
+                trial.probe_method_candidate(pending, recv_ty, expr_ty, parts, candidate)
+            });
+            let keeps = fit.keeps_literal_defaults || !literal_defaults;
             match fit.viability {
-                // Neither a sole candidate nor a literal default can settle
-                // the call until the spread's arity and types are known.
-                Viability::PendingSpread(_) => return (Vec::new(), true),
-                Viability::Undecided => undecided = true,
+                Viability::PendingSpread(reason) => {
+                    pending_spread.get_or_insert(reason);
+                    if pending_dependency.is_none() {
+                        pending_dependency = fit.pending_dependency;
+                    }
+                }
+                Viability::Undecided => {
+                    undecided = true;
+                    undecided_candidates.push(candidate);
+                    if pending_dependency.is_none() {
+                        pending_dependency = fit.pending_dependency;
+                    }
+                }
                 Viability::Incompatible => {}
-                Viability::Viable => strict.push(entry),
-                Viability::ReturnTypeMismatch => soft.push(entry),
+                Viability::Viable => {
+                    if pending_dependency.is_none() {
+                        pending_dependency = fit.pending_dependency.clone();
+                    }
+                    strict.push((candidate, keeps));
+                    strict_fits.push((keeps, fit));
+                }
+                Viability::ReturnTypeMismatch => {
+                    soft.push((candidate, keeps));
+                    soft_fits.push((keeps, fit));
+                }
             }
         }
-        let viable = if strict.is_empty() { soft } else { strict };
-        let viable = prefer_literal_defaults(viable);
-        (
-            self.dedup_equivalent_pending_method_candidates(viable),
-            undecided,
-        )
+        let blocked = undecided || pending_spread.is_some();
+        if blocked {
+            let blocked_live_candidates = if undecided {
+                let live = if !strict.is_empty() { strict } else { soft };
+                self.dedup_equivalent_pending_method_candidates(prefer_literal_defaults(live))
+            } else {
+                Vec::new()
+            };
+            return CandidateSelection {
+                viable: Vec::new(),
+                undecided_candidates,
+                blocked_live_candidates,
+                blocked: true,
+                pending_spread,
+                pending_dependency,
+                common_ret_ty: None,
+                common_arg_contexts: vec![None; pending.arg_slots.len()],
+            };
+        }
+        let use_strict = !strict.is_empty();
+        let chosen_pairs = if use_strict { strict } else { soft };
+        let chosen_fits_raw = if use_strict { strict_fits } else { soft_fits };
+        let has_default_keeping = chosen_pairs.iter().any(|&(_, keeps)| keeps);
+        let chosen_fits: Vec<_> = chosen_fits_raw
+            .into_iter()
+            .filter(|(keeps, _)| !has_default_keeping || *keeps)
+            .map(|(_, fit)| fit)
+            .collect();
+        let viable =
+            self.dedup_equivalent_pending_method_candidates(prefer_literal_defaults(chosen_pairs));
+        let common_ret_ty = if chosen_fits.len() > 1 {
+            chosen_fits
+                .iter()
+                .map(|fit| fit.ret_ty)
+                .collect::<Option<Vec<_>>>()
+                .and_then(|tys| {
+                    let [first, rest @ ..] = tys.as_slice() else {
+                        return None;
+                    };
+                    rest.iter().all(|ty| ty == first).then_some(*first)
+                })
+        } else {
+            None
+        };
+        let mut common_arg_contexts = vec![None; pending.arg_slots.len()];
+        if !chosen_fits.is_empty() {
+            for (idx, slot_ctx) in common_arg_contexts.iter_mut().enumerate() {
+                let first = chosen_fits[0]
+                    .arg_contexts
+                    .get(idx)
+                    .and_then(|c| c.as_ref());
+                if let Some(first) = first
+                    && chosen_fits[1..].iter().all(|fit| {
+                        fit.arg_contexts.get(idx).and_then(|c| c.as_ref()) == Some(first)
+                    })
+                {
+                    *slot_ctx = Some(first.clone());
+                }
+            }
+        }
+        CandidateSelection {
+            viable,
+            undecided_candidates,
+            blocked_live_candidates: Vec::new(),
+            blocked: false,
+            pending_spread: None,
+            pending_dependency,
+            common_ret_ty,
+            common_arg_contexts,
+        }
+    }
+
+    /// Commits any `Unchecked` `ArgSlot` whose contextual hint is unanimously
+    /// entailed across all live candidates of a closed candidate set. Each
+    /// committed slot transitions to `Checked` and is never re-elaborated.
+    fn commit_entailed_arg_contexts(
+        &mut self,
+        pending: &mut env::PendingMethod<'db>,
+        selection: &CandidateSelection<'db>,
+    ) -> bool {
+        if selection.blocked || selection.viable.is_empty() {
+            return false;
+        }
+        let mut progressed = false;
+        for (slot, ctx) in pending
+            .arg_slots
+            .iter_mut()
+            .zip(&selection.common_arg_contexts)
+        {
+            let Some(ctx) = ctx else {
+                continue;
+            };
+            let env::ArgSlot::Unchecked { expr, site, .. } = *slot else {
+                continue;
+            };
+            let saved = self.enter_lexical_site(site);
+            let hint = match ctx {
+                env::EntailedArgContext::Callback(expectation) => {
+                    self.env.expect_closure(expr, expectation.clone());
+                    self.fresh_ty()
+                }
+                env::EntailedArgContext::TypeValue(ty)
+                | env::EntailedArgContext::LiteralBytes(ty) => *ty,
+            };
+            self.check_expr(expr, hint);
+            self.leave_lexical_site(saved);
+            *slot = env::ArgSlot::Checked { expr };
+            progressed = true;
+        }
+        progressed
     }
 
     /// Resolves the deferred call `pending`, typed `expr_ty`, to `candidate`
@@ -3580,6 +4458,7 @@ impl<'db> TyChecker<'db> {
     fn resolve_pending_method(
         &mut self,
         pending: &env::PendingMethod<'db>,
+        arg_slots: &mut [env::ArgSlot],
         candidate: env::PendingMethodCandidate<'db>,
         recv_ty: TyId<'db>,
         expr_ty: TyId<'db>,
@@ -3622,6 +4501,7 @@ impl<'db> TyChecker<'db> {
             recv_ty,
             expr_ty,
             parts,
+            arg_slots,
         );
     }
 
@@ -3629,7 +4509,7 @@ impl<'db> TyChecker<'db> {
     /// is chosen: checks the arguments, which are already typed, against
     /// `callable`, and registers the call.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn finish_pending_call(
+    fn finish_pending_call(
         &mut self,
         expr: ExprId,
         span: DynLazySpan<'db>,
@@ -3638,6 +4518,7 @@ impl<'db> TyChecker<'db> {
         recv_ty: TyId<'db>,
         expr_ty: TyId<'db>,
         (receiver, generic_args, call_args): PendingCallParts<'db>,
+        arg_slots: &mut [env::ArgSlot],
     ) {
         let db = self.db;
         let body = self.env.body();
@@ -3670,7 +4551,7 @@ impl<'db> TyChecker<'db> {
             call_args,
             args_span,
             Some((receiver, receiver_prop)),
-            true,
+            arg_slots,
         );
 
         callable.process_constraints(self, expr, span);
@@ -3870,177 +4751,6 @@ impl<'db> TyChecker<'db> {
                 true
             }
             Err(_) => false,
-        }
-    }
-
-    /// How `candidate` fits the deferred method call `pending` on a receiver
-    /// of type `recv_ty`, typed `expr_ty`.
-    fn method_viability(
-        &mut self,
-        pending: &env::PendingMethod<'db>,
-        recv_ty: TyId<'db>,
-        expr_ty: TyId<'db>,
-        (receiver, generic_args, call_args): PendingCallParts<'db>,
-        candidate: env::PendingMethodCandidate<'db>,
-    ) -> CandidateFit<'db> {
-        let db = self.db;
-        let body = self.env.body();
-        let scope = self.env.scope();
-        let assumptions = self.env.assumptions();
-        let snap = self.snapshot_state();
-
-        // A comparison that fails on a projection waiting on inference can
-        // succeed once the projection normalizes.
-        let rejection = |lhs: TyId<'db>, rhs: TyId<'db>| {
-            if depends_on_type_inference(db, lhs) || depends_on_type_inference(db, rhs) {
-                Viability::Undecided
-            } else {
-                Viability::Incompatible
-            }
-        };
-        let mut undecided_generic_arg = false;
-        let mut keeps_literal_defaults = false;
-        let mut fixed_ret_ty = None;
-        let viability = (|| {
-            if candidate
-                .refinements
-                .is_some_and(|eqs| !eqs.apply(&mut self.table))
-            {
-                return Viability::Incompatible;
-            }
-            let inst = candidate.inst;
-            let inst_self = self.table.instantiate_to_term(inst.self_ty(db));
-            if self.table.unify(inst_self, recv_ty).is_err() {
-                return rejection(inst_self, recv_ty);
-            }
-            // A candidate whose `Self` is an open literal fits the type the literal
-            // takes only if that type implements its trait. While the literal is
-            // open, nothing is ruled out here.
-            if candidate.literal_self {
-                let goal = self.normalize_trait_goal(inst);
-                let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-                let query = CanonicalGoalQuery::new(db, goal, assumptions);
-                if matches!(
-                    is_goal_query_satisfiable(db, solve_cx, &query),
-                    GoalSatisfiability::UnSat(_)
-                ) {
-                    return Viability::Incompatible;
-                }
-            }
-
-            let Ok(func_ty) =
-                try_instantiate_trait_method(db, candidate.method, &mut self.table, recv_ty, inst)
-            else {
-                return Viability::Incompatible;
-            };
-            let func_ty = self.table.instantiate_to_term(func_ty);
-            let Ok(mut callable) =
-                Callable::new(db, func_ty, receiver.span(body).into(), Some(inst))
-            else {
-                return Viability::Incompatible;
-            };
-
-            match unify_explicit_call_generic_args(
-                &mut callable,
-                self,
-                generic_args,
-                CallGenericArgPhase::Probe,
-                |this, _, given, current| {
-                    let unifies = this.probe_method_types(given, *current);
-                    undecided_generic_arg |=
-                        !unifies && matches!(rejection(given, *current), Viability::Undecided);
-                    unifies
-                },
-            ) {
-                Ok(()) => {}
-                Err(CallGenericArgUnifyError::UnificationFailed) if undecided_generic_arg => {
-                    return Viability::Undecided;
-                }
-                Err(CallGenericArgUnifyError::InvalidArgument(error))
-                    if matches!(error.cause, InvalidCause::PendingDependency(..)) =>
-                {
-                    self.env
-                        .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
-                }
-                Err(CallGenericArgUnifyError::TooManyArgs { .. })
-                | Err(CallGenericArgUnifyError::UnificationFailed)
-                | Err(CallGenericArgUnifyError::InvalidArgument(_)) => {
-                    return Viability::Incompatible;
-                }
-            }
-
-            let (params, pending_spread) = match callable.params_resolving(db, |shape| {
-                normalize_ty(db, shape.fold_with(db, &mut self.table), scope, assumptions)
-            }) {
-                Ok(params) => (params, None),
-                Err(callable::UnresolvedSpread { prefix, shape }) => {
-                    let Some(reason) = crate::analysis::ty::visitor::pending_reason(db, shape)
-                    else {
-                        return Viability::Incompatible;
-                    };
-                    (prefix, Some(reason))
-                }
-            };
-            let arity = call_args.len() + 1;
-            if params.len() > arity || (pending_spread.is_none() && params.len() != arity) {
-                return Viability::Incompatible;
-            }
-
-            let Some(receiver_prop) = self.env.typed_expr(receiver) else {
-                return Viability::Incompatible;
-            };
-            let mut all_arg_tys = Vec::with_capacity(arity);
-            all_arg_tys.push(receiver_prop.ty);
-            for arg in call_args.iter() {
-                let Some(prop) = self.env.typed_expr(arg.expr) else {
-                    return Viability::Incompatible;
-                };
-                all_arg_tys.push(prop.ty);
-            }
-
-            for (&given, param) in all_arg_tys.iter().zip(&params) {
-                let expected = normalize_ty(
-                    db,
-                    param.shape.erased_ty(db).fold_with(db, &mut self.table),
-                    scope,
-                    assumptions,
-                );
-                let given =
-                    normalize_ty(db, given.fold_with(db, &mut self.table), scope, assumptions);
-                if !self.probe_method_types(given, expected) {
-                    return rejection(given, expected);
-                }
-            }
-            if pending_spread.is_none() {
-                keeps_literal_defaults = self.keeps_literal_defaults(all_arg_tys);
-                callable.process_constraints(self, pending.expr, pending.span.clone());
-            }
-
-            let ret_ty = normalize_ty(
-                db,
-                callable.ret_ty(db).fold_with(db, &mut self.table),
-                scope,
-                assumptions,
-            );
-            fixed_ret_ty = (!ret_ty.has_var(db)).then_some(ret_ty);
-
-            match (self.probe_method_types(expr_ty, ret_ty), pending_spread) {
-                (true, Some(reason)) => Viability::PendingSpread(reason),
-                (false, Some(_)) => Viability::Incompatible,
-                (true, None) => Viability::Viable,
-                (false, None) => Viability::ReturnTypeMismatch,
-            }
-        })();
-        if let Some(reason) = candidate.pending {
-            self.env.defer_for(reason);
-        }
-        let pending_dependency = self.env.pending_dependency.take();
-        self.rollback_state(snap);
-        CandidateFit {
-            pending_dependency,
-            viability,
-            keeps_literal_defaults,
-            ret_ty: fixed_ret_ty,
         }
     }
 
@@ -5059,8 +5769,7 @@ impl<'db> TyChecker<'db> {
                     return;
                 };
                 if let Some(ident) = path.as_ident(self.db) {
-                    let current = self.env.current_block_idx();
-                    if self.env.get_block(current).lookup_var(ident).is_none() {
+                    if self.env.lookup_var_in_current_block(ident).is_none() {
                         let binding = LocalBinding::local(
                             pat,
                             matches!(
@@ -10510,5 +11219,464 @@ fn check(_ x: own Wrap<u8>) { require(x) }
         );
         let (module, _) = db.top_mod(file);
         db.assert_no_diags(module);
+    }
+}
+
+#[cfg(test)]
+mod slice2_tests {
+    use camino::Utf8PathBuf;
+
+    use crate::{
+        analysis::{
+            initialize_analysis_pass,
+            semantic::{
+                SemanticAccessAnalysisPass, collect_blocked_semantic_bodies,
+                identity_semantic_instance_key,
+            },
+            ty::{
+                fold::TyFoldable,
+                ty_def::{Kind, PrimTy, TyBase, TyData, TyId, TyVarSort},
+            },
+        },
+        hir_def::ItemKind,
+        test_db::{HirAnalysisTestDb, format_diagnostics},
+    };
+
+    use super::{BodyOwner, TyChecker};
+
+    fn check_source_no_diags(case: &str, source: &str) {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(Utf8PathBuf::from(format!("{case}.fe")), source);
+        let (module, _) = db.top_mod(file);
+        let mut passes = initialize_analysis_pass();
+        passes.add_module_pass("SemanticAccess", Box::new(SemanticAccessAnalysisPass));
+        let diags = passes.run_on_module(&db, module);
+        let text = format_diagnostics(&db, &diags);
+        let blocked = collect_blocked_semantic_bodies(&db, module);
+        assert!(
+            !text.contains("error[") && blocked.is_empty(),
+            "{case}: unexpected diagnostics or blocked bodies (blocked={}):\n{text}",
+            blocked.len()
+        );
+    }
+
+    fn check_source_diags(case: &str, source: &str) -> String {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(Utf8PathBuf::from(format!("{case}.fe")), source);
+        let (module, _) = db.top_mod(file);
+        let mut passes = initialize_analysis_pass();
+        passes.add_module_pass("SemanticAccess", Box::new(SemanticAccessAnalysisPass));
+        let diags = passes.run_on_module(&db, module);
+        format_diagnostics(&db, &diags)
+    }
+
+    #[test]
+    fn early_and_late_context_independent_args_checked_once() {
+        check_source_no_diags(
+            "slice2_context_independent_args",
+            r#"
+struct W<T> { v: T }
+fn word() -> u256 { 7 }
+
+trait Inspect<P> {
+    fn inspect(self, _ p: P) -> u256
+}
+impl<P> Inspect<P> for W<u256> {
+    fn inspect(self, _ p: P) -> u256 { 1 }
+}
+impl<P> Inspect<P> for W<u8> {
+    fn inspect(self, _ p: P) -> u256 { 2 }
+}
+
+trait Buf {
+    fn take(self, _ data: [u8; 4]) -> u256
+}
+impl Buf for W<u256> {
+    fn take(self, _ data: [u8; 4]) -> u256 { 1 }
+}
+impl Buf for W<u8> {
+    fn take(self, _ data: [u8; 4]) -> u256 { 2 }
+}
+
+const LENGTH: usize = 4
+
+fn early_calls() -> u256 {
+    let one: u256 = 1
+    let zero: u8 = 0
+    let w = W { v: one }
+    let local: u256 = 3
+    let a = w.inspect(word())
+    let b = w.inspect({ word() })
+    let c = {
+        let local: u256 = 9
+        w.inspect(local)
+    }
+    let d = w.take([zero; LENGTH])
+    let _ = local
+    a + b + c + d
+}
+
+fn late_calls() -> u256 {
+    let x = 5
+    let zero: u8 = 0
+    let local: u256 = 3
+    let w = W { v: x }
+    let a = w.inspect(word())
+    let b = w.inspect({ word() })
+    let c = {
+        let local: u256 = 9
+        w.inspect(local)
+    }
+    let d = w.take([zero; LENGTH])
+    let y: u256 = x
+    let _ = y
+    let _ = local
+    a + b + c + d
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn early_and_late_callback_args_and_nested_capture() {
+        check_source_no_diags(
+            "slice2_callback_args",
+            r#"
+struct Item { id: u256 }
+struct W<T> { v: T }
+
+trait Apply {
+    fn apply<F: Fn(Item) -> u256>(self, _ f: F) -> u256 uses F::E
+}
+impl Apply for W<u256> {
+    fn apply<F: Fn(Item) -> u256>(self, _ f: F) -> u256 uses F::E {
+        f(Item { id: 1 })
+    }
+}
+impl Apply for W<u8> {
+    fn apply<F: Fn(Item) -> u256>(self, _ f: F) -> u256 uses F::E {
+        f(Item { id: 2 })
+    }
+}
+
+fn early_apply() -> u256 {
+    let one: u256 = 1
+    W { v: one }.apply(|item| item.id)
+}
+
+fn late_apply() -> u256 {
+    let x = 5
+    let r = W { v: x }.apply(|item| item.id)
+    let y: u256 = x
+    r + y
+}
+
+fn nested_capture() -> u256 {
+    let x = 5
+    let offset: u256 = 10
+    let run = || W { v: x }.apply(|item| item.id + offset)
+    let y: u256 = x
+    run() + y
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn review9_p1_1_block_record_and_span_args() {
+        check_source_no_diags(
+            "slice2_review9_p1_1",
+            r#"
+struct Width {}
+struct Subject {}
+struct MemSpan {}
+struct MemBuffer {}
+
+impl MemBuffer {
+    fn empty() -> MemBuffer { MemBuffer {} }
+    fn span(self) -> MemSpan { MemSpan {} }
+}
+
+trait Measure<T> {
+    fn measure(self, _ value: T) -> u256
+}
+impl Measure<u256> for Width {
+    fn measure(self, _ value: u256) -> u256 { value }
+}
+impl Measure<bool> for Width {
+    fn measure(self, _ value: bool) -> u256 { 0 }
+}
+
+trait Foo<T> {
+    fn foo(self, _ s: T) -> u256
+}
+impl Foo<Subject> for Width {
+    fn foo(self, _ s: Subject) -> u256 { 1 }
+}
+impl Foo<u256> for Width {
+    fn foo(self, _ s: u256) -> u256 { 2 }
+}
+
+trait SpanEq<T> {
+    fn same(self, _ other: T) -> bool
+}
+impl SpanEq<MemSpan> for MemSpan {
+    fn same(self, _ other: MemSpan) -> bool { true }
+}
+impl SpanEq<u256> for MemSpan {
+    fn same(self, _ other: u256) -> bool { false }
+}
+
+fn exercise(_ buf: MemBuffer, _ s: Width) -> bool {
+    let x: u256 = 4
+    let m = Width {}.measure({ x })
+    let f = s.foo(Subject {})
+    let eq = buf.span().same(MemBuffer::empty().span())
+    eq && m + f == 5
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn review9_p1_2_delayed_operand_preserves_view_mode_and_sealed_row() {
+        check_source_no_diags(
+            "slice2_review9_p1_2_view",
+            r#"
+struct W<T> { v: T }
+struct NonCopy { a: u256 }
+
+trait Inspect<P> {
+    fn inspect(self, _ p: P) -> u256
+}
+impl<P> Inspect<P> for W<u256> {
+    fn inspect(self, _ p: P) -> u256 { 1 }
+}
+impl<P> Inspect<P> for W<u8> {
+    fn inspect(self, _ p: P) -> u256 { 2 }
+}
+
+fn exercise(_ nc: NonCopy) -> u256 {
+    let x = 5
+    let run = |p: NonCopy| {
+        let a = W { v: x }.inspect(p)
+        let b = W { v: x }.inspect(p)
+        a + b
+    }
+    let y: u256 = x
+    run(nc) + y
+}
+"#,
+        );
+
+        let sealed_diags = check_source_diags(
+            "slice2_review9_p1_2_sealed",
+            r#"
+struct Log { n: u256 }
+struct W<T> { v: T }
+struct Item { id: u256 }
+
+trait Note {
+    fn note(self) -> u256 uses (log: Log)
+}
+impl Note for W<u256> {
+    fn note(self) -> u256 uses (log: Log) { log.n }
+}
+impl Note for W<u8> {
+    fn note(self) -> u256 uses (log: Log) { log.n }
+}
+
+trait Apply {
+    fn apply<F: Fn(Item) -> u256>(self, _ f: F) -> u256 uses F::E
+}
+impl Apply for W<u256> {
+    fn apply<F: Fn(Item) -> u256>(self, _ f: F) -> u256 uses F::E { f(Item { id: 1 }) }
+}
+impl Apply for W<u8> {
+    fn apply<F: Fn(Item) -> u256>(self, _ f: F) -> u256 uses F::E { 0 }
+}
+
+fn read_log() -> u256 uses (log: Log) { log.n }
+
+fn exercise() -> u256 uses (log: Log) {
+    let x = 5
+    let g = || W { v: x }.apply(|item| read_log() + item.id)
+    let y: u256 = x
+    g() + y
+}
+"#,
+        );
+        assert!(
+            sealed_diags.contains("error[8-0151]"),
+            "expected sealed-row error[8-0151], got:\n{sealed_diags}"
+        );
+    }
+
+    #[test]
+    fn undecided_assoc_type_rival_pruned_and_ambiguous() {
+        check_source_no_diags(
+            "slice2_trace4_pruned",
+            r#"
+struct Boxed<T> { v: T }
+
+trait TyMap {
+    type Out
+}
+impl TyMap for u256 {
+    type Out = bool
+}
+impl TyMap for u8 {
+    type Out = u256
+}
+
+trait Direct {
+    fn pick(self, _ x: u256) -> u256
+}
+trait Mapped<T: TyMap> {
+    fn pick(self, _ x: T::Out) -> u256
+}
+
+impl Direct for Boxed<u256> {
+    fn pick(self, _ x: u256) -> u256 { 1 }
+}
+impl Direct for Boxed<u16> {
+    fn pick(self, _ x: u256) -> u256 { 3 }
+}
+impl<T: TyMap> Mapped<T> for Boxed<T> {
+    fn pick(self, _ x: T::Out) -> u256 { 2 }
+}
+
+fn exercise() -> u256 {
+    let t = 5
+    let arg: u256 = 9
+    let r = Boxed { v: t }.pick(arg)
+    let y: u256 = t
+    let _ = y
+    r
+}
+"#,
+        );
+
+        let ambig_diags = check_source_diags(
+            "slice2_trace4_ambiguous",
+            r#"
+struct Boxed<T> { v: T }
+
+trait TyMap {
+    type Out
+}
+impl TyMap for u256 {
+    type Out = bool
+}
+impl TyMap for u8 {
+    type Out = u256
+}
+
+trait Direct {
+    fn pick(self, _ x: u256) -> u256
+}
+trait Mapped<T: TyMap> {
+    fn pick(self, _ x: T::Out) -> u256
+}
+
+impl Direct for Boxed<u8> {
+    fn pick(self, _ x: u256) -> u256 { 1 }
+}
+impl Direct for Boxed<u16> {
+    fn pick(self, _ x: u256) -> u256 { 3 }
+}
+impl<T: TyMap> Mapped<T> for Boxed<T> {
+    fn pick(self, _ x: T::Out) -> u256 { 2 }
+}
+
+fn exercise() -> u256 {
+    let t = 5
+    let arg: u256 = 9
+    let r = Boxed { v: t }.pick(arg)
+    let y: u8 = t
+    let _ = y
+    r
+}
+"#,
+        );
+        assert!(
+            ambig_diags.contains("error[8-0028]") || ambig_diags.contains("multiple"),
+            "expected ambiguity diagnostic when undecided associated-type rival becomes viable, got:\n{ambig_diags}"
+        );
+    }
+
+    #[test]
+    fn pure_trial_rollback_invariance() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("slice2_trial_rollback.fe"),
+            r#"
+struct W<T> { v: T }
+trait Pick {
+    fn pick(self, _ x: u256) -> u256
+}
+impl Pick for W<u256> {
+    fn pick(self, _ x: u256) -> u256 { 1 }
+}
+impl Pick for W<u8> {
+    fn pick(self, _ x: u256) -> u256 { 2 }
+}
+fn exercise() -> u256 {
+    let x = 5
+    let one: u256 = 1
+    let r = W { v: x }.pick(one)
+    let y: u256 = x
+    r + y
+}
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let func = module
+            .all_items(&db)
+            .iter()
+            .find_map(|item| match item {
+                ItemKind::Func(func)
+                    if func
+                        .name(&db)
+                        .to_opt()
+                        .is_some_and(|name| name.data(&db) == "exercise") =>
+                {
+                    Some(*func)
+                }
+                _ => None,
+            })
+            .expect("exercise function");
+        let _key = identity_semantic_instance_key(&db, BodyOwner::Func(func, None));
+        let mut tc = TyChecker::new(&db, BodyOwner::Func(func, None)).expect("TyChecker");
+        let var = tc.table.new_var(TyVarSort::General, &Kind::Star);
+        let u256_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::U256)));
+        let bool_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Bool)));
+
+        let diags_before = tc.diags.len();
+        let deferred_before = tc.env.deferred_len();
+        let pending_dep_before = tc.env.pending_dependency.clone();
+        let var_before = var.fold_with(&db, &mut tc.table);
+
+        let failed: Result<(), ()> = tc.with_trial(|trial| {
+            trial
+                .table
+                .unify(var, u256_ty)
+                .expect("first unify succeeds");
+            trial.pending_dependency = Some("synthetic".into());
+            let _ = trial.table.unify(var, bool_ty);
+            Err(())
+        });
+        assert!(failed.is_err());
+
+        assert_eq!(tc.diags.len(), diags_before);
+        assert_eq!(tc.env.deferred_len(), deferred_before);
+        assert_eq!(tc.env.pending_dependency, pending_dep_before);
+        assert_eq!(
+            var.fold_with(&db, &mut tc.table),
+            var_before,
+            "TrialContext failed to roll back unification table mutation"
+        );
+        // After rollback, `var` must still be free to unify with `bool_ty`.
+        assert!(tc.table.unify(var, bool_ty).is_ok());
     }
 }

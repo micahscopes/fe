@@ -507,7 +507,7 @@ impl<'db> TyChecker<'db> {
                     .any(|call| !self.rows_awaiting_inference(&call.callable).is_empty());
                 self.env.register_for_loop_plan(stmt, plan);
                 if waits {
-                    let site = self.env.call_site();
+                    let site = self.capture_lexical_site(None);
                     self.env.register_pending_effects(PendingEffects {
                         target: PendingEffectsTarget::Loop(stmt),
                         site,

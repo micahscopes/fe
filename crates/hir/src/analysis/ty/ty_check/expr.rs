@@ -934,6 +934,9 @@ impl<'db> TyChecker<'db> {
         self.resolve_pending(Some(def));
         let (info, effects) = self.env.leave_closure(expr);
 
+        // Preserve any delayed captures discovered during pre-scan or
+        // `resolve_pending(Some(def))` identically on `ClosureTy` and
+        // `ClosureInfo`.
         let parent_args = match self.env.owner() {
             BodyOwner::Func(func, _) => CallableDef::Func(func).params(self.db).to_vec(),
             _ => Vec::new(),
@@ -2456,8 +2459,15 @@ impl<'db> TyChecker<'db> {
             );
         }
 
-        let args_admission =
-            callable.check_args(self, expr, args, call_span.clone().args(), None, false);
+        let mut arg_slots = self.fresh_call_arg_slots(expr, args);
+        let args_admission = callable.check_args(
+            self,
+            expr,
+            args,
+            call_span.clone().args(),
+            None,
+            &mut arg_slots,
+        );
 
         // The callee's bounds infer what its rows need, such as the
         // arguments of a function item passed for an `F: Fn(..)`.
@@ -2508,7 +2518,7 @@ impl<'db> TyChecker<'db> {
                     &canonical,
                     ambiguous,
                     args,
-                    false,
+                    None,
                     callee_span,
                 );
             }
@@ -2558,13 +2568,14 @@ impl<'db> TyChecker<'db> {
             return ExprProp::invalid(self.db);
         }
         self.env.record_value_call(expr);
+        let mut arg_slots = self.fresh_call_arg_slots(expr, args);
         let args_admission = callable.check_args(
             self,
             expr,
             args,
             call_span.clone().args(),
             Some((callee, callee_prop)),
-            false,
+            &mut arg_slots,
         );
         callable.process_constraints(self, expr, call_span.callee().into());
         self.finalize_and_admit_call(expr, callable, args_admission, None, None)
@@ -3049,8 +3060,8 @@ impl<'db> TyChecker<'db> {
 
     /// Defers a call whose method is one of several trait methods, which
     /// argument and result types choose once the body is checked, unless the
-    /// arguments already leave one. `span` is the method's name, or a value
-    /// call's callee.
+    /// Defers a method call whose candidates are `ambiguous`, reusing
+    /// `arg_slots` so no `ContextIndependent` argument is checked twice.
     #[allow(clippy::too_many_arguments)]
     fn defer_method_call(
         &mut self,
@@ -3059,7 +3070,7 @@ impl<'db> TyChecker<'db> {
         canonical: &Canonicalized<'db, TyId<'db>>,
         ambiguous: AmbiguousTraitMethods<'db>,
         args: &[HirCallArg<'db>],
-        args_typed: bool,
+        arg_slots: Option<Vec<super::env::ArgSlot>>,
         span: DynLazySpan<'db>,
     ) -> ExprProp<'db> {
         let method_name = ambiguous.candidates[0]
@@ -3069,13 +3080,15 @@ impl<'db> TyChecker<'db> {
             .to_opt()
             .expect("trait methods have names");
         let candidates = self.pending_method_candidates(ambiguous, canonical, method_name);
+        let arg_slots = arg_slots
+            .unwrap_or_else(|| self.prepare_method_arg_slots(expr, args, &candidates, &[]));
         self.defer_pending_method(
             expr,
             receiver_ty,
             method_name,
             candidates,
             args,
-            args_typed,
+            arg_slots,
             span,
             false,
         )
@@ -3084,8 +3097,8 @@ impl<'db> TyChecker<'db> {
 
     /// Defers a call to the best of `candidates`: see `defer_method_call`.
     /// With `refuse_unfit`, a call that no candidate fits at all is not
-    /// deferred, and the caller checks it another way, with the arguments
-    /// typed.
+    /// deferred, returning `Err(arg_slots)` so the caller checks it another way
+    /// without re-checking already-checked arguments.
     #[allow(clippy::too_many_arguments)]
     fn defer_pending_method(
         &mut self,
@@ -3094,10 +3107,10 @@ impl<'db> TyChecker<'db> {
         method_name: IdentId<'db>,
         candidates: Vec<PendingMethodCandidate<'db>>,
         args: &[HirCallArg<'db>],
-        args_typed: bool,
+        arg_slots: Vec<super::env::ArgSlot>,
         span: DynLazySpan<'db>,
         refuse_unfit: bool,
-    ) -> Option<ExprProp<'db>> {
+    ) -> Result<ExprProp<'db>, Vec<super::env::ArgSlot>> {
         let typed = ExprProp::new(self.fresh_ty(), true);
         self.env.type_expr(expr, typed.clone());
         if let Some(literal) = self.open_literal_sort(receiver_ty) {
@@ -3109,19 +3122,15 @@ impl<'db> TyChecker<'db> {
                 literal,
             });
         }
-        // The arguments are typed now so that they constrain the choice.
-        for arg in args {
-            if !args_typed || self.env.typed_expr(arg.expr).is_none() {
-                self.check_expr_unknown(arg.expr);
-            }
-        }
-        let pending = super::env::PendingMethod {
+        let site = self.capture_lexical_site(Some(expr));
+        let mut pending = super::env::PendingMethod {
             expr,
             recv_ty: receiver_ty,
             method_name,
             candidates,
+            arg_slots,
             span,
-            site: self.env.call_site(),
+            site,
         };
         // Inference only narrows the candidates, unless one is rejected on a
         // projection that waits on it, and the call's type is not yet
@@ -3130,34 +3139,60 @@ impl<'db> TyChecker<'db> {
         // operator applied to it: `!s.eq(t)`.
         if let Some(parts) = super::pending_call_parts(self.db, self.body(), &self.env, expr) {
             let recv_ty = receiver_ty.fold_with(self.db, &mut self.table);
-            let (viable, undecided) =
-                self.viable_pending_candidates(&pending, recv_ty, typed.ty, parts, false);
-            if !undecided && let [candidate] = viable[..] {
-                self.resolve_pending_method(&pending, candidate, recv_ty, typed.ty, parts);
-                return Some(typed);
-            }
-            if refuse_unfit && !undecided && viable.is_empty() {
-                return None;
-            }
-            // For the same reason, a type all fitting candidates return is
-            // the call's: `!s.eq("serve")` is a `bool` whichever impl the
-            // literal picks.
-            if !undecided
-                && let Some(ret_tys) = viable
-                    .iter()
-                    .map(|&candidate| {
-                        self.method_viability(&pending, recv_ty, typed.ty, parts, candidate)
-                            .ret_ty
-                    })
-                    .collect::<Option<Vec<_>>>()
-                && let [ret_ty, rest @ ..] = &ret_tys[..]
-                && rest.iter().all(|ty| ty == ret_ty)
+            let mut selection =
+                self.select_pending_candidates(&pending, recv_ty, typed.ty, parts, false);
+            if !selection.blocked
+                && let [candidate] = selection.viable.as_slice()
             {
-                self.equate_ty(typed.ty, *ret_ty, pending.span.clone());
+                let candidate = *candidate;
+                let mut arg_slots = std::mem::take(&mut pending.arg_slots);
+                self.resolve_pending_method(
+                    &pending,
+                    &mut arg_slots,
+                    candidate,
+                    recv_ty,
+                    typed.ty,
+                    parts,
+                );
+                return Ok(typed);
+            }
+            if refuse_unfit && !selection.blocked && selection.viable.is_empty() {
+                return Err(pending.arg_slots);
+            }
+            // Publish a rigid common return type or unanimous contextual hint
+            // ONLY when no rival is undecided, pending a spread, or externally
+            // blocked.
+            if !selection.blocked {
+                if let Some(ret_ty) = selection.common_ret_ty {
+                    self.equate_ty(typed.ty, ret_ty, pending.span.clone());
+                }
+                if self.commit_entailed_arg_contexts(&mut pending, &selection) {
+                    let recv_ty = receiver_ty.fold_with(self.db, &mut self.table);
+                    selection =
+                        self.select_pending_candidates(&pending, recv_ty, typed.ty, parts, false);
+                    if !selection.blocked
+                        && let [candidate] = selection.viable.as_slice()
+                    {
+                        let candidate = *candidate;
+                        let mut arg_slots = std::mem::take(&mut pending.arg_slots);
+                        self.resolve_pending_method(
+                            &pending,
+                            &mut arg_slots,
+                            candidate,
+                            recv_ty,
+                            typed.ty,
+                            parts,
+                        );
+                        return Ok(typed);
+                    }
+                    if refuse_unfit && !selection.blocked && selection.viable.is_empty() {
+                        return Err(pending.arg_slots);
+                    }
+                }
             }
         }
         self.env.register_pending_method(pending);
-        Some(typed)
+        Ok(typed)
     }
 
     /// A callee's return type with the call's generic arguments filled in can
@@ -3268,13 +3303,14 @@ impl<'db> TyChecker<'db> {
         direct_callee: Option<ExprId>,
     ) -> ExprProp<'db> {
         let arg_expr = args[0].expr;
+        let mut arg_slots = self.fresh_call_arg_slots(expr, args);
         let args_admission = callable.check_args(
             self,
             expr,
             args,
             expr.span(self.body()).into_call_expr().args(),
             receiver,
-            false,
+            &mut arg_slots,
         );
         if let Some(callee) = direct_callee {
             self.env
@@ -3298,7 +3334,7 @@ impl<'db> TyChecker<'db> {
         if !self.rows_awaiting_inference(callable).is_empty()
             || !self.resolve_call_effects(expr, callable, false)
         {
-            let site = self.env.call_site();
+            let site = self.capture_lexical_site(Some(expr));
             self.env
                 .register_pending_effects(PendingEffects { target, site });
             return CallAdmission::Admitted;
@@ -3375,11 +3411,7 @@ impl<'db> TyChecker<'db> {
     /// still wait, registers it again and returns false, unless `force`, which
     /// binds each open literal in them to its fallback type: their effects
     /// depend on that type, so it can't change afterwards.
-    pub(super) fn resolve_pending_effects(
-        &mut self,
-        pending: PendingEffects<'db>,
-        force: bool,
-    ) -> bool {
+    pub(super) fn resolve_pending_effects(&mut self, pending: PendingEffects, force: bool) -> bool {
         let callables: Vec<_> = match pending.target {
             PendingEffectsTarget::Call(expr) => {
                 self.env.callable_expr(expr).into_iter().cloned().collect()
@@ -3405,7 +3437,7 @@ impl<'db> TyChecker<'db> {
             let settled = arg.fold_with(self.db, &mut Prober::new(&mut self.table, scope));
             self.table.unify(arg, settled).ok();
         }
-        self.env.enter_call_site(&pending.site);
+        let saved = self.enter_lexical_site(pending.site);
         let mut resolved = true;
         match pending.target {
             PendingEffectsTarget::Call(expr) => {
@@ -3446,7 +3478,7 @@ impl<'db> TyChecker<'db> {
                 }
             }
         }
-        self.env.leave_call_site();
+        self.leave_lexical_site(saved);
         if !resolved {
             self.env.register_pending_effects(pending);
             return false;
@@ -4654,97 +4686,128 @@ impl<'db> TyChecker<'db> {
         )
     }
 
-    /// Type each argument once, before probing individual overrides. An
-    /// ordinary overload uses the argument's inferred type. A sole method
-    /// can instead supply a Type hint, and the override itself may be that
-    /// method when there is no known provider yet.
-    fn check_unhinted_method_args(
+    /// Creates unchecked `ArgSlot`s for a call whose callee is already known.
+    fn fresh_call_arg_slots(
         &mut self,
+        call_expr: ExprId,
         args: &[HirCallArg<'db>],
-        known: &Result<MethodCandidate<'db>, MethodSelectionError<'db>>,
-    ) {
-        let db = self.db;
-        for (i, arg) in args.iter().enumerate() {
-            let unhinted = match self.env.expr_data(arg.expr) {
-                Partial::Present(Expr::Closure { .. } | Expr::Lit(..)) => false,
-                // These checkers never take an expected type.
-                Partial::Present(
-                    Expr::Call(..)
-                    | Expr::Cast(..)
-                    | Expr::Field(..)
-                    | Expr::Un(..)
-                    | Expr::Bin(..)
-                    | Expr::Try(..),
-                ) => true,
-                _ => match known {
-                    Err(MethodSelectionError::AmbiguousTraitMethod(_)) => true,
-                    Ok(MethodCandidate::TraitMethod(cand)) => {
-                        let params = cand.method.arg_tys(db);
-                        params.len() == args.len() + 1
-                            && matches!(
-                                params[i + 1].instantiate_identity().base_ty(db).data(db),
-                                TyData::TyBase(base) if !matches!(base, TyBase::TypeVal(_))
-                            )
+    ) -> Vec<super::env::ArgSlot> {
+        let site = self.capture_lexical_site(Some(call_expr));
+        args.iter()
+            .map(|arg| {
+                if self.env.typed_expr(arg.expr).is_some() {
+                    super::env::ArgSlot::Checked { expr: arg.expr }
+                } else {
+                    super::env::ArgSlot::Unchecked {
+                        expr: arg.expr,
+                        site,
+                        need: super::env::ContextNeed::ContextIndependent,
                     }
-                    _ => false,
-                },
-            };
-            if unhinted {
-                self.check_expr_unknown(arg.expr);
-            }
-        }
+                }
+            })
+            .collect()
     }
 
-    /// Read argument types without committing context-dependent expression
-    /// checking to a pending override. Unknown arguments cannot rule it out.
-    fn override_argument_ty(
+    /// Classifies method call arguments using the exact `ArgSlot` denylist
+    /// (`RECONCILIATION.md` §7) against `candidates` and `extra_methods`, then
+    /// elaborates ONLY `ContextIndependent` arguments once up front.
+    fn prepare_method_arg_slots(
         &mut self,
-        callable: &Callable<'db>,
-        arg: ExprId,
-        param: TyId<'db>,
-    ) -> Option<TyId<'db>> {
+        call_expr: ExprId,
+        args: &[HirCallArg<'db>],
+        candidates: &[PendingMethodCandidate<'db>],
+        extra_methods: &[Func<'db>],
+    ) -> Vec<super::env::ArgSlot> {
         let db = self.db;
-        if let Some(ty) = callable.compile_time_string_literal_arg_expected(self, arg, param) {
-            return Some(ty);
-        }
-        if let Some(given) = self.env.typed_expr(arg) {
-            return Some(self.normalize_ty(given.ty));
-        }
-        let path = match self.env.expr_data(arg) {
-            Partial::Present(Expr::Lit(lit)) => return Some(self.lit_ty_for_expected(lit, param)),
-            Partial::Present(Expr::Path(Partial::Present(path))) => *path,
-            _ => return None,
-        };
-        let resolved = if path.is_bare_ident(db) {
-            let span = arg.span(self.body()).into_path_expr();
-            resolve_ident_expr(
-                db,
-                &self.env,
-                path,
-                span.clone().path(),
-                span.into(),
-                ExpectedPathKind::Value,
-                &LoweringContext::new(),
-            )
-        } else {
-            ResolvedPathInBody::Reso(
-                crate::analysis::name_resolution::resolve_path(
-                    db,
-                    path,
-                    self.env.scope(),
-                    self.env.assumptions(),
-                    true,
-                )
-                .ok()?,
-            )
-        };
-        match resolved {
-            ResolvedPathInBody::Binding(binding) => {
-                Some(self.normalize_ty(self.env.lookup_binding_ty(&binding)))
+        let body = self.body();
+        let scope = self.env.scope();
+        let assumptions = self.env.assumptions();
+        let site = self.capture_lexical_site(Some(call_expr));
+        let mut slots = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            if self.env.typed_expr(arg.expr).is_some() {
+                slots.push(super::env::ArgSlot::Checked { expr: arg.expr });
+                continue;
             }
-            ResolvedPathInBody::Reso(PathRes::Const(_, ty)) => Some(self.normalize_ty(ty)),
-            _ => None,
+            let param_idx = i + 1;
+            let mut any_type_val = false;
+            let mut any_bytes = false;
+            for cand in candidates {
+                let param_tys = cand.method.arg_tys(db);
+                if let Some(param) = param_tys.get(param_idx) {
+                    let method_params = CallableDef::Func(cand.method).params(db);
+                    let trait_args = cand.inst.args(db);
+                    let prefix_len = trait_args.len().min(method_params.len());
+                    let mut full_args = Vec::with_capacity(method_params.len());
+                    full_args.extend_from_slice(&trait_args[..prefix_len]);
+                    if method_params.len() > prefix_len {
+                        full_args.extend_from_slice(&method_params[prefix_len..]);
+                    }
+                    let ty = normalize_ty(
+                        db,
+                        crate::analysis::ty::normalize::normalize_with_trait_evidence(
+                            db,
+                            param.instantiate(db, &full_args),
+                            cand.method.scope(),
+                            cand.inst,
+                        ),
+                        scope,
+                        assumptions,
+                    );
+                    any_type_val |= ty.is_type_val(db).is_some();
+                    any_bytes |= self.string_literal_should_use_byte_array(ty);
+                }
+            }
+            for &method in extra_methods {
+                let param_tys = method.arg_tys(db);
+                if let Some(param) = param_tys.get(param_idx) {
+                    let ty = param.instantiate_identity();
+                    any_type_val |= ty.is_type_val(db).is_some();
+                    any_bytes |= self.string_literal_should_use_byte_array(ty);
+                }
+            }
+            let need = super::callable::classify_arg_context_need(
+                db,
+                body,
+                arg.expr,
+                any_type_val,
+                any_bytes,
+            );
+            if need == super::env::ContextNeed::ContextIndependent {
+                self.check_expr_unknown(arg.expr);
+                slots.push(super::env::ArgSlot::Checked { expr: arg.expr });
+            } else {
+                slots.push(super::env::ArgSlot::Unchecked {
+                    expr: arg.expr,
+                    site,
+                    need,
+                });
+            }
         }
+        slots
+    }
+
+    fn known_methods_for_filter(
+        known: &Result<MethodCandidate<'db>, MethodSelectionError<'db>>,
+    ) -> SmallVec<[Func<'db>; 4]> {
+        let mut out = SmallVec::new();
+        match known {
+            Ok(MethodCandidate::TraitMethod(cand) | MethodCandidate::NeedsConfirmation(cand)) => {
+                out.push(cand.method);
+            }
+            Ok(MethodCandidate::InherentMethod(probed)) => {
+                if let CallableDef::Func(func) = probed.def {
+                    out.push(func);
+                }
+            }
+            Err(MethodSelectionError::AmbiguousTraitMethod(amb)) => {
+                for cand in &amb.candidates {
+                    out.push(cand.cand.method);
+                }
+            }
+            _ => {}
+        }
+        out
     }
 
     fn check_method_call(
@@ -4796,7 +4859,7 @@ impl<'db> TyChecker<'db> {
             }
         }
         let mut literal_trait = None;
-        let mut args_typed = false;
+        let mut method_arg_slots: Option<Vec<super::env::ArgSlot>> = None;
         let method_span: DynLazySpan<'db> = call_span.clone().method_name().into();
         match self.string_receiver_choice(receiver_prop.ty, method_name) {
             StringReceiver::NotLiteral => {}
@@ -4832,7 +4895,7 @@ impl<'db> TyChecker<'db> {
                 // Several traits give the method: which one is chosen when the
                 // whole body is known, as for a receiver of a known type, each
                 // with the literal as its `Self`.
-                let candidates = traits
+                let candidates: Vec<_> = traits
                     .iter()
                     .filter_map(|literal_trait| {
                         let method = *literal_trait.def.method_defs(self.db).get(&method_name)?;
@@ -4848,21 +4911,24 @@ impl<'db> TyChecker<'db> {
                         })
                     })
                     .collect();
-                if let Some(deferred) = self.defer_pending_method(
+                let arg_slots = self.prepare_method_arg_slots(expr, args, &candidates, &[]);
+                match self.defer_pending_method(
                     expr,
                     receiver_prop.ty,
                     method_name,
                     candidates,
                     args,
-                    false,
+                    arg_slots,
                     method_span.clone(),
                     true,
                 ) {
-                    return deferred;
+                    Ok(deferred) => return deferred,
+                    Err(reused_slots) => {
+                        method_arg_slots = Some(reused_slots);
+                    }
                 }
                 // No trait takes these arguments: the call is checked on the
                 // default type, which reports the mismatch.
-                args_typed = true;
                 let Some(sort) = self.open_literal_sort(receiver_prop.ty) else {
                     return ExprProp::invalid(self.db);
                 };
@@ -5024,51 +5090,28 @@ impl<'db> TyChecker<'db> {
                         if params.len() != args.len() + 1 {
                             return false;
                         }
-                        if !args_typed {
-                            self.check_unhinted_method_args(args, known);
-                            args_typed = true;
+                        if method_arg_slots.is_none() {
+                            let mut extra = Self::known_methods_for_filter(known);
+                            extra.push(method);
+                            method_arg_slots =
+                                Some(self.prepare_method_arg_slots(expr, args, &[], &extra));
                         }
-                        let snapshot = self.snapshot_state();
-                        let fits = (|| {
-                            let db = self.db;
-                            // An impl parameter and a method parameter can
-                            // share a kind. Open both in the same probe.
-                            let def = CallableDef::Func(method);
-                            let fresh = self
-                                .table
-                                .instantiate_with_fresh_vars(def.params(db).to_vec());
-                            let func_ty = TyId::foldl(db, TyId::func(db, def), &fresh);
-                            let Ok(mut callable) =
-                                Callable::new(db, func_ty, method_span.clone(), None)
-                            else {
-                                return false;
-                            };
-                            if let Err(error) = super::unify_explicit_call_generic_args(
-                                &mut callable,
-                                self,
+                        let slots = method_arg_slots.as_deref().expect("slots initialized");
+                        let (fits, pending_dep) = self.with_trial(|trial| {
+                            let fits = trial.probe_override(
+                                *receiver,
                                 *generic_args,
-                                super::CallGenericArgPhase::Probe,
-                                |tc, _, given, current| tc.probe_method_types(given, *current),
-                            ) {
-                                return matches!(error, super::CallGenericArgUnifyError::InvalidArgument(error) if matches!(error.cause, InvalidCause::PendingDependency(..)));
-                            }
-                            for (arg, param) in std::iter::once(*receiver)
-                                .chain(args.iter().map(|arg| arg.expr))
-                                .zip(params)
-                            {
-                                let param = self
-                                    .normalize_ty(param.instantiate(db, callable.generic_args()));
-                                if let Some(given) =
-                                    self.override_argument_ty(&callable, arg, param)
-                                    && !self.probe_method_types(given, param)
-                                {
-                                    return false;
-                                }
-                            }
-                            let ret = self.normalize_ty(callable.ret_ty(db));
-                            self.probe_method_types(expected, ret)
-                        })();
-                        self.rollback_state(snapshot);
+                                args,
+                                slots,
+                                expected,
+                                method,
+                                method_span.clone(),
+                            );
+                            (fits, trial.pending_dependency.take())
+                        });
+                        if fits && self.env.pending_dependency.is_none() {
+                            self.env.pending_dependency = pending_dep;
+                        }
                         fits
                     },
                 )
@@ -5086,7 +5129,7 @@ impl<'db> TyChecker<'db> {
                         &canonical_r_ty,
                         ambiguous,
                         args,
-                        args_typed,
+                        method_arg_slots,
                         call_span.method_name().into(),
                     );
                 }
@@ -5200,13 +5243,15 @@ impl<'db> TyChecker<'db> {
         }
 
         let literal_ty = receiver_prop.ty;
+        let mut arg_slots =
+            method_arg_slots.unwrap_or_else(|| self.fresh_call_arg_slots(expr, args));
         let args_admission = callable.check_args(
             self,
             expr,
             args,
             call_span.clone().args(),
             Some((*receiver, receiver_prop)),
-            args_typed,
+            &mut arg_slots,
         );
 
         callable.process_constraints(self, expr, call_span.method_name().into());
@@ -7752,16 +7797,39 @@ fn resolve_ident_expr<'db>(
     };
 
     let ref_frame = path.local_quote_origin(db).map(|o| o.frame_id);
-    let mut current_idx = env.current_block_idx();
+    let mut node_id = env.current_var_node();
 
     loop {
-        let block = env.get_block(current_idx);
-        if let Some(binding) = block.lookup_var_for_frame(ident, ref_frame) {
-            return ResolvedPathInBody::Binding(binding);
-        }
+        let block_idx = env.var_node(node_id).block_idx;
+        let mut owns_scope = false;
+        let mut block_scope = env.var_node(node_id).scope;
+        let mut cur = node_id;
+        let next_block_node = loop {
+            let node = env.var_node(cur);
+            if node.block_idx != block_idx {
+                break Some(cur);
+            }
+            if let Some((name, bind_frame, binding)) = node.binding
+                && name == ident
+            {
+                let compatible = match (ref_frame, bind_frame) {
+                    (Some(r), Some(b)) => r == b,
+                    _ => true,
+                };
+                if compatible {
+                    return ResolvedPathInBody::Binding(binding);
+                }
+            }
+            owns_scope = node.owns_scope;
+            block_scope = node.scope;
+            match node.parent {
+                Some(parent) => cur = parent,
+                None => break None,
+            }
+        };
 
-        if block.owns_scope {
-            let scope = block.scope;
+        if owns_scope {
+            let scope = block_scope;
             let directive = QueryDirective::for_scope(db, scope).disallow_lex();
             let query = EarlyNameQueryId::new(db, ident, scope, directive);
             let bucket = if ref_frame.is_some() {
@@ -7784,10 +7852,10 @@ fn resolve_ident_expr<'db>(
                 return resolved;
             }
         }
-        if current_idx == 0 {
-            break;
+        match next_block_node {
+            Some(next) => node_id = next,
+            None => break,
         }
-        current_idx -= 1;
     }
 
     let (lookup_scope, disallow_lex) = if !path.is_self_ty(db)

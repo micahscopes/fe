@@ -1,7 +1,7 @@
 use crate::{
     hir_def::{
-        BinOp, CallArg as HirCallArg, Expr, ExprId, FieldIndex, GenericArg, GenericArgListId,
-        IdentId, ItemKind, LitKind, ModeMarker, Partial,
+        BinOp, Body, CallArg as HirCallArg, Expr, ExprId, FieldIndex, GenericArg, GenericArgListId,
+        IdentId, ItemKind, LitKind, ModeMarker, Partial, Stmt,
     },
     span::{
         DynLazySpan,
@@ -14,7 +14,7 @@ use salsa::SalsaValue;
 use super::{
     BodyOwner, BodyPathSite, EffectParamSite, ExprProp, LocalBinding, TraitObligationOutcome,
     TyChecker, ValuePathRef,
-    env::{ClosureExpectation, func_declared_bounds, func_signature},
+    env::{ClosureExpectation, TyCheckEnv, func_declared_bounds, func_signature},
 };
 use crate::analysis::{
     HirAnalysisDb,
@@ -34,17 +34,17 @@ use crate::analysis::{
         shape::Shape,
         trait_def::{AssocBinding, ResolvedMethodInstance, TraitInstId},
         trait_resolution::{
-            PendingReason, TraitSolveCx, check_trait_inst_wf,
+            PendingReason, PredicateListId, TraitSolveCx, check_trait_inst_wf,
             constraint::collect_func_decl_constraints,
         },
         ty_def::{BorrowKind, InvalidCause, Kind, ShapeCon, TyBase, TyData, TyFlags, TyId},
         ty_error::emit_invalid_ty_error,
         ty_lower::{CompleteSubst, collect_generic_params, lower_generic_arg_list},
+        unify::UnificationTable,
         visitor::{TyVisitable, TyVisitor, collect_flags},
     },
 };
 use crate::core::semantic::{ProviderBinding, ProviderSource, param_env};
-use crate::hir_def::Body;
 use crate::hir_def::CallableDef;
 use crate::hir_def::params::FuncParamMode;
 
@@ -56,7 +56,6 @@ pub(super) enum CallGenericArgUnifyError<'db> {
 
 #[derive(Clone, Copy)]
 pub(super) enum CallGenericArgPhase {
-    Probe,
     Check(ExprId),
 }
 
@@ -284,10 +283,7 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
     mut unify_arg: impl FnMut(&mut TyChecker<'db>, usize, TyId<'db>, &mut TyId<'db>) -> bool,
 ) -> Result<(), CallGenericArgUnifyError<'db>> {
     let db = tc.db;
-    let lowering_cx = match phase {
-        CallGenericArgPhase::Probe => LoweringContext::new(),
-        CallGenericArgPhase::Check(_) => tc.operand_lowering_context(),
-    };
+    let lowering_cx = tc.operand_lowering_context();
     let offset = callable.callable_def.offset_to_explicit_params_position(db);
     let explicit_arg_count = callable.generic_args.len() - offset;
     let given = args.data(db);
@@ -329,12 +325,7 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
                     db,
                     &callable.generic_args[..offset],
                     &provided,
-                    match phase {
-                        CallGenericArgPhase::Probe => DefaultApplication::CallProbe(&lowering_cx),
-                        CallGenericArgPhase::Check(_) => {
-                            DefaultApplication::CheckedMetadata(&lowering_cx)
-                        }
-                    },
+                    DefaultApplication::CheckedMetadata(&lowering_cx),
                     &mut tc.table,
                 )
                 .map_err(CallGenericArgUnifyError::InvalidArgument)
@@ -344,22 +335,15 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
             Ok(provided)
         }
     };
-    if let CallGenericArgPhase::Check(expr) = phase {
-        let site = BodyPathSite::Expr(tc.body(), expr);
-        tc.env
-            .register_path_formed_types(site, lowering_cx.take_formed_types());
-        tc.env
-            .const_dependencies
-            .extend(lowering_cx.take_const_dependencies());
-    }
+    let CallGenericArgPhase::Check(expr) = phase;
+    let site = BodyPathSite::Expr(tc.body(), expr);
+    tc.env
+        .register_path_formed_types(site, lowering_cx.take_formed_types());
+    tc.env
+        .const_dependencies
+        .extend(lowering_cx.take_const_dependencies());
     let completed_args = completed_args?;
     debug_assert_eq!(completed_args.len(), explicit_arg_count);
-    if matches!(phase, CallGenericArgPhase::Probe)
-        && completed_args.iter().any(|arg| arg.has_pending(db))
-    {
-        tc.env
-            .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
-    }
 
     for (idx, (completed, current)) in completed_args
         .into_iter()
@@ -372,6 +356,100 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
         {
             *current = completed;
         } else if !unify_arg(tc, idx, completed, current) {
+            return Err(CallGenericArgUnifyError::UnificationFailed);
+        }
+    }
+
+    Ok(())
+}
+
+/// Pure read-only variant of [`unify_explicit_call_generic_args`] for
+/// [`super::TrialContext`]. Reads `env` immutably and writes only to `table`
+/// and `pending_dependency`.
+pub(super) fn unify_explicit_call_generic_args_probe<'db>(
+    callable: &mut Callable<'db>,
+    db: &'db dyn HirAnalysisDb,
+    env: &TyCheckEnv<'db>,
+    table: &mut UnificationTable<'db>,
+    pending_dependency: &mut Option<String>,
+    args: GenericArgListId<'db>,
+    mut unify_arg: impl FnMut(
+        &mut UnificationTable<'db>,
+        &mut Option<String>,
+        TyId<'db>,
+        &mut TyId<'db>,
+    ) -> bool,
+) -> Result<(), CallGenericArgUnifyError<'db>> {
+    let lowering_cx = LoweringContext::new();
+    let offset = callable.callable_def.offset_to_explicit_params_position(db);
+    let explicit_arg_count = callable.generic_args.len() - offset;
+    let given = args.data(db);
+    let given_count = given.len();
+    if given_count > explicit_arg_count {
+        return Err(CallGenericArgUnifyError::TooManyArgs {
+            given: given_count,
+            expected: explicit_arg_count,
+        });
+    }
+
+    let inferred = &callable.generic_args[offset..];
+    let mut provided: Vec<_> = lower_generic_arg_list(
+        db,
+        args,
+        Some(callable.callable_def.generic_owner()),
+        env.scope(),
+        env.assumptions(),
+        &lowering_cx,
+    )
+    .into_iter()
+    .zip(given)
+    .zip(inferred)
+    .map(|((lowered, arg), &var)| match arg {
+        GenericArg::Infer => var,
+        _ => lowered,
+    })
+    .collect();
+    let completed_args = match callable.callable_def {
+        CallableDef::Func(func) => {
+            let param_set = collect_generic_params(db, func.into());
+            let required = param_set.required_explicit_param_count(db);
+            provided.extend_from_slice(&inferred[given_count.min(required)..required]);
+            param_set
+                .complete_call_args(
+                    db,
+                    &callable.generic_args[..offset],
+                    &provided,
+                    DefaultApplication::CallProbe(&lowering_cx),
+                    table,
+                )
+                .map_err(CallGenericArgUnifyError::InvalidArgument)
+        }
+        CallableDef::VariantCtor(_) | CallableDef::StructCtor(_) => {
+            provided.extend_from_slice(&inferred[given_count..]);
+            Ok(provided)
+        }
+    };
+    let completed_args = completed_args?;
+    debug_assert_eq!(completed_args.len(), explicit_arg_count);
+    if completed_args.iter().any(|arg| arg.has_pending(db)) {
+        pending_dependency.get_or_insert_with(|| {
+            crate::analysis::ty::trait_resolution::PendingReason::Input
+                .message()
+                .into()
+        });
+    }
+
+    for (idx, (completed, current)) in completed_args
+        .into_iter()
+        .zip(&mut callable.generic_args[offset..])
+        .enumerate()
+    {
+        if given
+            .get(idx)
+            .is_none_or(|arg| matches!(arg, GenericArg::Infer))
+        {
+            *current = completed;
+        } else if !unify_arg(table, pending_dependency, completed, current) {
             return Err(CallGenericArgUnifyError::UnificationFailed);
         }
     }
@@ -690,7 +768,7 @@ impl<'db> Callable<'db> {
         self.mode = mode;
     }
 
-    fn normalize_with_trait_evidence<T>(&self, db: &'db dyn HirAnalysisDb, value: T) -> T
+    pub(super) fn normalize_with_trait_evidence<T>(&self, db: &'db dyn HirAnalysisDb, value: T) -> T
     where
         T: TyFoldable<'db>,
     {
@@ -835,7 +913,7 @@ impl<'db> Callable<'db> {
         call_args: &[HirCallArg<'db>],
         span: LazyCallArgListSpan<'db>,
         receiver: Option<(ExprId, ExprProp<'db>)>,
-        already_typed: bool,
+        arg_slots: &mut [super::env::ArgSlot],
     ) -> super::CallAdmission {
         let db = tc.db;
 
@@ -879,17 +957,20 @@ impl<'db> Callable<'db> {
             Vec::with_capacity(call_args.len())
         };
 
+        let prev_active_params = tc.env.set_active_call_params(Some((expr, params.clone())));
         for (i, hir_arg) in call_args.iter().enumerate() {
-            let already_typed = already_typed && tc.env.typed_expr(hir_arg.expr).is_some();
             let arg_idx = if has_receiver { i + 1 } else { i };
+            let slot = &mut arg_slots[i];
             // An extra argument of a variadic call takes its own type.
             let Some(param) = params.get(arg_idx) else {
-                args.push(CallArg::from_hir_arg(
+                args.push(CallArg::commit_slot(
                     tc,
                     hir_arg,
+                    slot,
                     span.clone().arg(i),
-                    already_typed,
                     None,
+                    None,
+                    false,
                 ));
                 continue;
             };
@@ -908,7 +989,8 @@ impl<'db> Callable<'db> {
                     ) || norm_param.is_type_val(db).is_some())
                     .then_some(norm_param)
                 });
-            if !already_typed
+            let mut closure_expectation = None;
+            if matches!(slot, super::env::ArgSlot::Unchecked { .. })
                 && matches!(
                     hir_arg.expr.data(db, tc.body()),
                     Partial::Present(Expr::Closure { .. })
@@ -924,30 +1006,28 @@ impl<'db> Callable<'db> {
                     );
                     let _ = tc.table.unify(given, expected);
                 }
-                if let Some(expectation) = self.closure_arg_expectation(tc, param_ty) {
-                    tc.env.expect_closure(hir_arg.expr, expectation);
-                }
+                closure_expectation = self.closure_arg_expectation(tc, param_ty);
             }
             // Infer the operand at its own kind. Only the call sees opaque
             // Type, so a block and its tail still have the same precise type.
             let reflected = matches!(param_ty.is_type_val(db), Some(Kind::Star))
                 && matches!(self.callable_def, CallableDef::Func(func)
                     if crate::analysis::ty::corelib::reflected_type_input(db, func, arg_idx));
-            let result = reflected.then(|| tc.fresh_ty());
-            let previous = std::mem::replace(&mut tc.reflected_type_input, result);
-            let mut arg = CallArg::from_hir_arg(
+            let mut arg = CallArg::commit_slot(
                 tc,
                 hir_arg,
+                slot,
                 span.clone().arg(i),
-                already_typed,
-                result.or(expected_hint),
+                expected_hint,
+                closure_expectation,
+                reflected,
             );
-            tc.reflected_type_input = previous;
             if reflected && tc.normalize_ty(arg.expr_prop.ty).is_type_val(db).is_some() {
                 arg.expr_prop.ty = param_ty;
             }
             args.push(arg);
         }
+        tc.env.set_active_call_params(prev_active_params);
 
         // No parameter names an extra argument, and the finalizer checks
         // that C can take its inferred type.
@@ -1393,22 +1473,164 @@ struct CallArg<'db> {
     expr_span: DynLazySpan<'db>,
 }
 
+/// Exact denylist classification of whether a call argument can change
+/// semantics under `Callable::check_args`'s selective contextual hints
+/// (`RECONCILIATION.md` §7). Default is `ContextIndependent`.
+pub(super) fn classify_arg_context_need<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+    expr: ExprId,
+    any_type_val_param: bool,
+    any_bytes_param: bool,
+) -> super::env::ContextNeed {
+    if expr_may_wrap_closure(db, body, expr) {
+        return super::env::ContextNeed::NeedsCallbackShape;
+    }
+    if any_bytes_param && expr_is_string_or_string_tuple(db, body, expr) {
+        return super::env::ContextNeed::NeedsLiteralBytesHint;
+    }
+    if any_type_val_param && expr_may_denote_type_val(db, body, expr) {
+        return super::env::ContextNeed::NeedsTypeValueHint;
+    }
+    super::env::ContextNeed::ContextIndependent
+}
+
+pub(super) fn expr_may_wrap_closure(db: &dyn HirAnalysisDb, body: Body<'_>, expr: ExprId) -> bool {
+    let Partial::Present(data) = expr.data(db, body) else {
+        return false;
+    };
+    match data {
+        Expr::Closure { .. } => true,
+        Expr::Block(stmts, _) => matches!(
+            stmts.last().map(|stmt| stmt.data(db, body)),
+            Some(Partial::Present(Stmt::Expr(tail))) if expr_may_wrap_closure(db, body, *tail)
+        ),
+        Expr::If(_, then, else_) => {
+            expr_may_wrap_closure(db, body, *then)
+                || else_.is_some_and(|else_| expr_may_wrap_closure(db, body, else_))
+        }
+        Expr::Match(_, Partial::Present(arms)) => arms
+            .iter()
+            .any(|arm| expr_may_wrap_closure(db, body, arm.body)),
+        Expr::With(_, body_expr) => expr_may_wrap_closure(db, body, *body_expr),
+        _ => false,
+    }
+}
+
+pub(super) fn expr_is_string_or_string_tuple(
+    db: &dyn HirAnalysisDb,
+    body: Body<'_>,
+    expr: ExprId,
+) -> bool {
+    match expr.data(db, body) {
+        Partial::Present(Expr::Lit(LitKind::String(_))) => true,
+        Partial::Present(Expr::Tuple(elems)) => elems
+            .iter()
+            .any(|&elem| expr_is_string_or_string_tuple(db, body, elem)),
+        _ => false,
+    }
+}
+
+/// Syntax that can denote a `Type` value when a candidate parameter has a
+/// `TypeVal` type. Deliberately excludes `Call`, `MethodCall`, and `RecordInit`
+/// so expressions like `word()`, `MemBuffer::empty().span()`, and `Subject {}`
+/// stay `ContextIndependent`.
+pub(super) fn expr_may_denote_type_val(
+    db: &dyn HirAnalysisDb,
+    body: Body<'_>,
+    expr: ExprId,
+) -> bool {
+    let Partial::Present(data) = expr.data(db, body) else {
+        return false;
+    };
+    match data {
+        Expr::Path(_) => true,
+        Expr::ArrayRep(elem, _) => expr_may_denote_type_val(db, body, *elem),
+        Expr::Tuple(elems) => elems
+            .iter()
+            .all(|&elem| expr_may_denote_type_val(db, body, elem)),
+        Expr::Block(stmts, _) => matches!(
+            stmts.last().map(|stmt| stmt.data(db, body)),
+            Some(Partial::Present(Stmt::Expr(tail))) if expr_may_denote_type_val(db, body, *tail)
+        ),
+        Expr::If(_, then, else_) => {
+            expr_may_denote_type_val(db, body, *then)
+                || else_.is_some_and(|else_| expr_may_denote_type_val(db, body, else_))
+        }
+        Expr::Match(_, Partial::Present(arms)) => arms
+            .iter()
+            .any(|arm| expr_may_denote_type_val(db, body, arm.body)),
+        Expr::With(_, body_expr) => expr_may_denote_type_val(db, body, *body_expr),
+        _ => false,
+    }
+}
+
+/// Pure closure expectation extraction usable inside both `TrialContext` and
+/// committed `Callable::check_args`.
+pub(super) fn closure_arg_expectation_in<'db>(
+    db: &'db dyn HirAnalysisDb,
+    table: &mut UnificationTable<'db>,
+    scope: crate::hir_def::scope_graph::ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    callable: &Callable<'db>,
+    param_ty: TyId<'db>,
+) -> Option<ClosureExpectation<'db>> {
+    let param_ty = normalize_ty(db, param_ty.fold_with(db, table), scope, assumptions);
+    collect_func_decl_constraints(db, callable.callable_def, true)
+        .instantiate(db, &callable.generic_args)
+        .list(db)
+        .iter()
+        .find_map(|&constraint| {
+            let constraint = callable.normalize_with_trait_evidence(db, constraint);
+            let constraint = normalize_ty(db, constraint.fold_with(db, table), scope, assumptions);
+            CallableTrait::of(db, constraint.def(db))?;
+            if normalize_ty(db, constraint.self_ty(db), scope, assumptions) != param_ty {
+                return None;
+            }
+            let shape = normalize_ty(db, *constraint.args(db).get(1)?, scope, assumptions);
+            Some(ClosureExpectation {
+                params: shape.as_params_shape(db)?,
+                ret: constraint
+                    .bound_assoc_ty(db, AssocBinding::of(out_ident(db)))
+                    .map(|ret| normalize_ty(db, ret.fold_with(db, table), scope, assumptions)),
+            })
+        })
+}
+
 impl<'db> CallArg<'db> {
-    fn from_hir_arg(
+    /// Commits `slot` at most once for `arg`. If `slot` is `Unchecked`,
+    /// restores its captured `LexicalSite` (including `enclosing_expr` on
+    /// `expr_stack`), checks `arg.expr` once, and transitions `slot` to
+    /// `Checked`. If `slot` is already `Checked`, adapts the recorded
+    /// `ExprProp` without ever re-entering `check_expr`.
+    fn commit_slot(
         tc: &mut TyChecker<'db>,
         arg: &HirCallArg<'db>,
+        slot: &mut super::env::ArgSlot,
         span: LazyCallArgSpan<'db>,
-        already_typed: bool,
         expected_hint: Option<TyId<'db>>,
+        closure_expectation: Option<ClosureExpectation<'db>>,
+        reflected: bool,
     ) -> Self {
-        let expr_prop = if already_typed && expected_hint.is_none() {
-            let db = tc.db;
-            tc.env
-                .typed_expr(arg.expr)
-                .unwrap_or_else(|| ExprProp::invalid(db))
-        } else {
-            let ty = expected_hint.unwrap_or_else(|| tc.fresh_ty());
-            tc.check_expr(arg.expr, ty)
+        let expr_prop = match *slot {
+            super::env::ArgSlot::Checked { expr } => tc
+                .env
+                .typed_expr(expr)
+                .unwrap_or_else(|| ExprProp::invalid(tc.db)),
+            super::env::ArgSlot::Unchecked { expr, site, .. } => {
+                let saved = tc.enter_lexical_site(site);
+                if let Some(expectation) = closure_expectation {
+                    tc.env.expect_closure(expr, expectation);
+                }
+                let result = reflected.then(|| tc.fresh_ty());
+                let previous = std::mem::replace(&mut tc.reflected_type_input, result);
+                let ty = result.or(expected_hint).unwrap_or_else(|| tc.fresh_ty());
+                let prop = tc.check_expr(expr, ty);
+                tc.reflected_type_input = previous;
+                tc.leave_lexical_site(saved);
+                *slot = super::env::ArgSlot::Checked { expr };
+                prop
+            }
         };
         let label = arg.label_eagerly(tc.db, tc.body());
         let label_span = arg.label.is_some().then(|| span.clone().label().into());
@@ -1477,24 +1699,14 @@ impl<'db> Callable<'db> {
         tc: &mut TyChecker<'db>,
         param_ty: TyId<'db>,
     ) -> Option<ClosureExpectation<'db>> {
-        let db = tc.db;
-        let param_ty = tc.normalize_ty(param_ty);
-        collect_func_decl_constraints(db, self.callable_def, true)
-            .instantiate(db, &self.generic_args)
-            .list(db)
-            .iter()
-            .find_map(|&constraint| {
-                let constraint = self.normalize_with_trait_evidence(db, constraint);
-                CallableTrait::of(db, constraint.def(db))?;
-                if tc.normalize_ty(constraint.self_ty(db)) != param_ty {
-                    return None;
-                }
-                let shape = tc.normalize_ty(*constraint.args(db).get(1)?);
-                Some(ClosureExpectation {
-                    params: shape.as_params_shape(db)?,
-                    ret: constraint.bound_assoc_ty(db, AssocBinding::of(out_ident(db))),
-                })
-            })
+        closure_arg_expectation_in(
+            tc.db,
+            &mut tc.table,
+            tc.env.scope(),
+            tc.env.assumptions(),
+            self,
+            param_ty,
+        )
     }
 
     pub(super) fn process_constraints(

@@ -169,11 +169,17 @@ pub(crate) struct TyCheckEnv<'db> {
     signature: PredicateListId<'db>,
     assumptions: PredicateListId<'db>,
     var_env: Vec<BlockEnv<'db>>,
+    var_nodes: Vec<VarNode<'db>>,
+    current_var_node: VarNodeId,
+    effect_frame_nodes: Vec<keyed_effect_env::EffectFrameNode<'db>>,
+    lexical_sites: Vec<LexicalSite<'db>>,
     /// The index of the block each binding is registered in, which tells
     /// whether a closure body's use of it is a capture.
     binding_block_idx: FxHashMap<LocalBinding<'db>, usize>,
     /// The closures whose bodies are being checked, innermost last.
     closure_stack: Vec<ActiveClosure<'db>>,
+    closure_boundaries: FxHashMap<ClosureDef<'db>, usize>,
+    closure_parents: FxHashMap<ClosureDef<'db>, Option<ClosureDef<'db>>>,
     closure_expectations: FxHashMap<ExprId, ClosureExpectation<'db>>,
     /// Accesses closures capture whose types were not yet known, with the
     /// path that captures each, to check once types are known.
@@ -183,9 +189,13 @@ pub(crate) struct TyCheckEnv<'db> {
     /// The effect environments of the closures checked so far, where their
     /// deferred calls resolve.
     closure_envs: FxHashMap<ExprId, keyed_effect_env::EffectEnv<'db>>,
-    /// The checked closure a deferred call being resolved is in, with the
-    /// environment its own replaced.
-    late_closure: Option<(ClosureDef<'db>, keyed_effect_env::EffectEnv<'db>)>,
+    /// Active resumed closure region, if resolving deferred work for a closed
+    /// closure. `CallRegion::Arguments` discovers captures without widening
+    /// the sealed effect row.
+    resumed_region: Option<(CallRegion<'db>, keyed_effect_env::EffectEnv<'db>)>,
+    /// Instantiated parameters of the call whose argument is currently being
+    /// elaborated (Review-9 P1 #2 hook for capture-operand resolution).
+    active_call_params: Option<(ExprId, Vec<super::callable::CallParam<'db>>)>,
     /// The components of the rows a function's effects name, when its view
     /// expands every row: the body uses them as its own effects.
     row_components: Vec<ResolvedEffectBindingInfo<'db>>,
@@ -294,7 +304,7 @@ struct ActiveClosure<'db> {
 /// The callable shape a closure literal is expected to implement, from the
 /// bound on the parameter it is passed to, deduced before its body is
 /// checked.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ClosureExpectation<'db> {
     /// The shape of each parameter.
     pub(super) params: Vec<Shape<'db>>,
@@ -364,14 +374,27 @@ impl<'db> TyCheckEnv<'db> {
             base_assumptions,
             signature: base_assumptions,
             assumptions: base_assumptions,
-            var_env: vec![BlockEnv::new(owner_scope, 0, true)],
+            var_env: vec![BlockEnv::new(owner_scope, 0, true, VarNodeId(0))],
+            var_nodes: vec![VarNode {
+                parent: None,
+                scope: owner_scope,
+                owns_scope: true,
+                block_idx: 0,
+                binding: None,
+            }],
+            current_var_node: VarNodeId(0),
+            effect_frame_nodes: Vec::new(),
+            lexical_sites: Vec::new(),
             binding_block_idx: FxHashMap::default(),
             closure_stack: Vec::new(),
+            closure_boundaries: FxHashMap::default(),
+            closure_parents: FxHashMap::default(),
             closure_expectations: FxHashMap::default(),
             access_captures: Vec::new(),
             closure_effects: FxHashMap::default(),
             closure_envs: FxHashMap::default(),
-            late_closure: None,
+            resumed_region: None,
+            active_call_params: None,
             row_components: Vec::new(),
             pending_vars: FxHashMap::default(),
             loop_stack: Vec::new(),
@@ -770,9 +793,38 @@ impl<'db> TyCheckEnv<'db> {
         }
     }
 
+    fn push_var_node(
+        &mut self,
+        parent: Option<VarNodeId>,
+        scope: ScopeId<'db>,
+        owns_scope: bool,
+        block_idx: usize,
+        binding: Option<(IdentId<'db>, Option<usize>, LocalBinding<'db>)>,
+    ) -> VarNodeId {
+        let id = VarNodeId(u32::try_from(self.var_nodes.len()).expect("var node arena overflow"));
+        self.var_nodes.push(VarNode {
+            parent,
+            scope,
+            owns_scope,
+            block_idx,
+            binding,
+        });
+        self.current_var_node = id;
+        id
+    }
+
     fn register_var_in_current_scope(&mut self, name: IdentId<'db>, binding: LocalBinding<'db>) {
         let block_idx = self.current_block_idx();
         let frame_id = self.binding_quote_frame(binding);
+        let scope = self.scope();
+        let owns_scope = self.var_nodes[self.current_var_node.0 as usize].owns_scope;
+        self.push_var_node(
+            Some(self.current_var_node),
+            scope,
+            owns_scope,
+            block_idx,
+            Some((name, frame_id, binding)),
+        );
         self.var_env
             .last_mut()
             .expect("scope exists")
@@ -1303,18 +1355,25 @@ impl<'db> TyCheckEnv<'db> {
             Partial::Present(Expr::Block(..)) => (ScopeId::Block(self.body, block), true),
             _ => (self.scope(), false),
         };
-
-        let var_env = BlockEnv::new(new_scope, self.var_env.len(), owns_scope);
+        let prev = self.current_var_node;
+        let block_idx = self.current_block_idx() + 1;
+        self.push_var_node(Some(prev), new_scope, owns_scope, block_idx, None);
+        let var_env = BlockEnv::new(new_scope, block_idx, owns_scope, prev);
         self.var_env.push(var_env);
     }
 
     pub(super) fn enter_lexical_scope(&mut self) {
-        let var_env = BlockEnv::new(self.scope(), self.var_env.len(), false);
+        let scope = self.scope();
+        let prev = self.current_var_node;
+        let block_idx = self.current_block_idx() + 1;
+        self.push_var_node(Some(prev), scope, false, block_idx, None);
+        let var_env = BlockEnv::new(scope, block_idx, false, prev);
         self.var_env.push(var_env);
     }
 
     pub(super) fn leave_scope(&mut self) {
-        self.var_env.pop().unwrap();
+        let popped = self.var_env.pop().unwrap();
+        self.current_var_node = popped.prev_var_node;
     }
 
     /// Starts checking the body of a closure whose expression is in the
@@ -1359,6 +1418,28 @@ impl<'db> TyCheckEnv<'db> {
         &mut self,
         expr: ExprId,
     ) -> (ClosureInfo<'db>, Vec<RowComponent<'db>>) {
+        let active_def = self
+            .closure_stack
+            .last()
+            .expect("closure stack is non-empty")
+            .def;
+        let boundary = self
+            .closure_stack
+            .last()
+            .expect("closure stack is non-empty")
+            .boundary_block_idx;
+        let parent_closure = self
+            .closure_stack
+            .iter()
+            .rev()
+            .nth(1)
+            .map(|parent| parent.def);
+        self.closure_boundaries.insert(active_def, boundary);
+        self.closure_parents.insert(active_def, parent_closure);
+        // Pre-scan unchecked delayed operands inside this closure so its
+        // interned `ClosureTy` capture list includes bindings referenced by
+        // arguments that resolve after the closure exits.
+        self.prescan_unchecked_arg_captures(active_def);
         self.leave_scope();
         let active = self
             .closure_stack
@@ -1388,6 +1469,265 @@ impl<'db> TyCheckEnv<'db> {
         (info, effects)
     }
 
+    fn prescan_unchecked_arg_captures(&mut self, def: ClosureDef<'db>) {
+        let unchecked: Vec<(ExprId, VarNodeId)> = self
+            .deferred
+            .iter()
+            .filter_map(|task| match task {
+                DeferredTask::Method(pending) => Some(pending),
+                _ => None,
+            })
+            .flat_map(|pending| pending.arg_slots.iter())
+            .filter_map(|slot| match *slot {
+                ArgSlot::Unchecked { expr, site, .. } => {
+                    let site = self.lexical_site(site);
+                    (site.closure_region.closure() == Some(def)).then_some((expr, site.var_node))
+                }
+                ArgSlot::Checked { .. } => None,
+            })
+            .collect();
+        let mut found = Vec::new();
+        for (expr, var_node) in unchecked {
+            let mut shadowed = Vec::new();
+            self.collect_free_bindings_in_expr(expr, var_node, &mut shadowed, &mut found);
+        }
+        for binding in found {
+            if !matches!(binding, LocalBinding::EffectParam { .. }) {
+                let ty = self.lookup_binding_ty(&binding);
+                self.record_capture(binding, ty);
+            }
+        }
+    }
+
+    fn collect_free_bindings_in_expr(
+        &self,
+        expr: ExprId,
+        var_node: VarNodeId,
+        shadowed: &mut Vec<IdentId<'db>>,
+        out: &mut Vec<LocalBinding<'db>>,
+    ) {
+        use crate::hir_def::Pat;
+        let Partial::Present(data) = expr.data(self.db, self.body) else {
+            return;
+        };
+        let collect_pat_names = |pat: PatId, names: &mut Vec<IdentId<'db>>| {
+            fn walk<'db>(
+                db: &'db dyn HirAnalysisDb,
+                body: Body<'db>,
+                pat: PatId,
+                names: &mut Vec<IdentId<'db>>,
+            ) {
+                let Partial::Present(data) = pat.data(db, body) else {
+                    return;
+                };
+                match data {
+                    Pat::Path(Partial::Present(path), _) if path.is_bare_ident(db) => {
+                        if let Some(ident) = path.ident(db).to_opt() {
+                            names.push(ident);
+                        }
+                    }
+                    Pat::Tuple(pats) | Pat::PathTuple(_, pats) => {
+                        for &p in pats {
+                            walk(db, body, p, names);
+                        }
+                    }
+                    Pat::Record(_, fields) => {
+                        for field in fields {
+                            walk(db, body, field.pat, names);
+                        }
+                    }
+                    Pat::Or(lhs, rhs) => {
+                        walk(db, body, *lhs, names);
+                        walk(db, body, *rhs, names);
+                    }
+                    _ => {}
+                }
+            }
+            walk(self.db, self.body, pat, names);
+        };
+        match data {
+            Expr::Path(Partial::Present(path)) if path.is_bare_ident(self.db) => {
+                let Some(ident) = path.ident(self.db).to_opt() else {
+                    return;
+                };
+                if shadowed.contains(&ident) {
+                    return;
+                }
+                let ref_frame = path.local_quote_origin(self.db).map(|o| o.frame_id);
+                if let Some(binding) = self.lookup_var_at_node(var_node, ident, ref_frame) {
+                    out.push(binding);
+                }
+            }
+            Expr::Closure { params, body, .. } => {
+                let mark = shadowed.len();
+                for param in params.data(self.db) {
+                    if let Some(name) = param.binding_name() {
+                        shadowed.push(name);
+                    }
+                }
+                self.collect_free_bindings_in_expr(*body, var_node, shadowed, out);
+                shadowed.truncate(mark);
+            }
+            Expr::Block(stmts, _) => {
+                let mark = shadowed.len();
+                for &stmt in stmts {
+                    let Partial::Present(stmt_data) = stmt.data(self.db, self.body) else {
+                        continue;
+                    };
+                    match stmt_data {
+                        Stmt::Let(pat, _, init, else_) => {
+                            if let Some(init) = init {
+                                self.collect_free_bindings_in_expr(*init, var_node, shadowed, out);
+                            }
+                            if let Some(else_) = else_ {
+                                self.collect_free_bindings_in_expr(*else_, var_node, shadowed, out);
+                            }
+                            collect_pat_names(*pat, shadowed);
+                        }
+                        Stmt::For(pat, iter, body, _) => {
+                            self.collect_free_bindings_in_expr(*iter, var_node, shadowed, out);
+                            let inner = shadowed.len();
+                            collect_pat_names(*pat, shadowed);
+                            self.collect_free_bindings_in_expr(*body, var_node, shadowed, out);
+                            shadowed.truncate(inner);
+                        }
+                        Stmt::While(cond, body) => {
+                            let inner = shadowed.len();
+                            self.collect_free_bindings_in_cond(*cond, var_node, shadowed, out);
+                            self.collect_free_bindings_in_expr(*body, var_node, shadowed, out);
+                            shadowed.truncate(inner);
+                        }
+                        Stmt::Expr(e) | Stmt::Loop(e) | Stmt::Return(Some(e)) | Stmt::Yield(e) => {
+                            self.collect_free_bindings_in_expr(*e, var_node, shadowed, out);
+                        }
+                        Stmt::Break | Stmt::Continue | Stmt::Return(None) => {}
+                    }
+                }
+                shadowed.truncate(mark);
+            }
+            Expr::If(cond, then, else_) => {
+                let inner = shadowed.len();
+                self.collect_free_bindings_in_cond(*cond, var_node, shadowed, out);
+                self.collect_free_bindings_in_expr(*then, var_node, shadowed, out);
+                shadowed.truncate(inner);
+                if let Some(else_) = else_ {
+                    self.collect_free_bindings_in_expr(*else_, var_node, shadowed, out);
+                }
+            }
+            Expr::Match(scrutinee, Partial::Present(arms)) => {
+                self.collect_free_bindings_in_expr(*scrutinee, var_node, shadowed, out);
+                for arm in arms {
+                    let inner = shadowed.len();
+                    collect_pat_names(arm.pat, shadowed);
+                    self.collect_free_bindings_in_expr(arm.body, var_node, shadowed, out);
+                    shadowed.truncate(inner);
+                }
+            }
+            Expr::With(bindings, body) => {
+                for binding in bindings {
+                    self.collect_free_bindings_in_expr(binding.value, var_node, shadowed, out);
+                }
+                self.collect_free_bindings_in_expr(*body, var_node, shadowed, out);
+            }
+            Expr::Call(callee, args) => {
+                self.collect_free_bindings_in_expr(*callee, var_node, shadowed, out);
+                for arg in args {
+                    self.collect_free_bindings_in_expr(arg.expr, var_node, shadowed, out);
+                }
+            }
+            Expr::MethodCall(recv, _, _, args) => {
+                self.collect_free_bindings_in_expr(*recv, var_node, shadowed, out);
+                for arg in args {
+                    self.collect_free_bindings_in_expr(arg.expr, var_node, shadowed, out);
+                }
+            }
+            Expr::Field(base, _)
+            | Expr::Un(base, _)
+            | Expr::Cast(base, _)
+            | Expr::Try(base)
+            | Expr::ArrayRep(base, _) => {
+                self.collect_free_bindings_in_expr(*base, var_node, shadowed, out);
+            }
+            Expr::Bin(lhs, rhs, _) | Expr::Assign(lhs, rhs) | Expr::AugAssign(lhs, rhs, _) => {
+                self.collect_free_bindings_in_expr(*lhs, var_node, shadowed, out);
+                self.collect_free_bindings_in_expr(*rhs, var_node, shadowed, out);
+            }
+            Expr::Tuple(elems) | Expr::Array(elems) => {
+                for &elem in elems {
+                    self.collect_free_bindings_in_expr(elem, var_node, shadowed, out);
+                }
+            }
+            Expr::RecordInit(_, fields) => {
+                for field in fields {
+                    self.collect_free_bindings_in_expr(field.expr, var_node, shadowed, out);
+                }
+            }
+            Expr::Assert(args) => {
+                for arg in args {
+                    self.collect_free_bindings_in_expr(arg.expr, var_node, shadowed, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_free_bindings_in_cond(
+        &self,
+        cond: crate::hir_def::CondId,
+        var_node: VarNodeId,
+        shadowed: &mut Vec<IdentId<'db>>,
+        out: &mut Vec<LocalBinding<'db>>,
+    ) {
+        let Partial::Present(cond_data) = cond.data(self.db, self.body) else {
+            return;
+        };
+        match cond_data {
+            crate::hir_def::Cond::Expr(e) => {
+                self.collect_free_bindings_in_expr(*e, var_node, shadowed, out);
+            }
+            crate::hir_def::Cond::Let(pat, e) => {
+                self.collect_free_bindings_in_expr(*e, var_node, shadowed, out);
+                fn walk<'db>(
+                    db: &'db dyn HirAnalysisDb,
+                    body: Body<'db>,
+                    pat: PatId,
+                    names: &mut Vec<IdentId<'db>>,
+                ) {
+                    let Partial::Present(data) = pat.data(db, body) else {
+                        return;
+                    };
+                    match data {
+                        Pat::Path(Partial::Present(path), _) if path.is_bare_ident(db) => {
+                            if let Some(ident) = path.ident(db).to_opt() {
+                                names.push(ident);
+                            }
+                        }
+                        Pat::Tuple(pats) | Pat::PathTuple(_, pats) => {
+                            for &p in pats {
+                                walk(db, body, p, names);
+                            }
+                        }
+                        Pat::Record(_, fields) => {
+                            for field in fields {
+                                walk(db, body, field.pat, names);
+                            }
+                        }
+                        Pat::Or(lhs, rhs) => {
+                            walk(db, body, *lhs, names);
+                            walk(db, body, *rhs, names);
+                        }
+                        _ => {}
+                    }
+                }
+                walk(self.db, self.body, *pat, shadowed);
+            }
+            crate::hir_def::Cond::Bin(lhs, rhs, _) => {
+                self.collect_free_bindings_in_cond(*lhs, var_node, shadowed, out);
+                self.collect_free_bindings_in_cond(*rhs, var_node, shadowed, out);
+            }
+        }
+    }
+
     /// The component of the innermost closure's row keyed by `key`, added
     /// as `name` if the row has none, with its provider if it is new. A
     /// component required `mut` anywhere is `mut`. A new trait-keyed
@@ -1412,7 +1752,7 @@ impl<'db> TyCheckEnv<'db> {
             }
             (held, key) => held == key,
         };
-        if let Some((def, _)) = &self.late_closure {
+        if let Some((CallRegion::Arguments(def), _)) = &self.resumed_region {
             let effect = self.closure_effects[&def.expr]
                 .iter()
                 .find(|effect| same_key(&effect.requirement.key))?;
@@ -1504,24 +1844,74 @@ impl<'db> TyCheckEnv<'db> {
         }
     }
 
-    /// Where a call checked now is: see `CallSite`.
-    pub(super) fn call_site(&self) -> CallSite<'db> {
-        CallSite {
-            frames: self.effect_env.with_frames(),
-            closure: self.closure_stack.last().map(|active| active.def),
-        }
+    /// Captures the full immutable lexical authority at the current AST site
+    /// into the persistent arena (O(1) 4-byte `SiteId`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn capture_lexical_site(
+        &mut self,
+        enclosing_expr: Option<ExprId>,
+        expected_return: TyId<'db>,
+        projection_shape: Option<Shape<'db>>,
+        explicit_yields: bool,
+        loop_target: Option<StmtId>,
+        overflow: crate::analysis::semantic::Overflow,
+    ) -> SiteId {
+        let closure_region = match &self.resumed_region {
+            Some((region, _)) => *region,
+            None => match self.closure_stack.last() {
+                Some(active) => CallRegion::Lexical(active.def),
+                None => CallRegion::Body,
+            },
+        };
+        let quote_origin =
+            enclosing_expr.and_then(|expr| self.body.expr_quote_origin(self.db, expr));
+        let effect_frame = self
+            .effect_env
+            .capture_with_frames(&mut self.effect_frame_nodes);
+        let id =
+            SiteId(u32::try_from(self.lexical_sites.len()).expect("lexical site arena overflow"));
+        self.lexical_sites.push(LexicalSite {
+            parent: None,
+            scope: self.scope(),
+            quote_origin,
+            var_node: self.current_var_node,
+            effect_frame,
+            closure_region,
+            enclosing_expr,
+            expected_return,
+            projection_shape,
+            explicit_yields,
+            loop_target,
+            overflow,
+            in_unsafe: false,
+        });
+        id
     }
 
-    /// Resolves what follows at `site`, a deferred call's, until
-    /// `leave_call_site`: under its `with` blocks, in its closure's body. A
-    /// closure already checked gives its finished environment, whose row is
-    /// fixed.
-    pub(super) fn enter_call_site(&mut self, site: &CallSite<'db>) {
-        debug_assert!(
-            site.closure.is_some() || self.closure_stack.is_empty(),
-            "a call outside closures resolves after them"
-        );
-        if let Some(def) = site.closure
+    pub(super) fn lexical_site(&self, site: SiteId) -> &LexicalSite<'db> {
+        &self.lexical_sites[site.0 as usize]
+    }
+
+    pub(super) fn site_closure(&self, site: SiteId) -> Option<ClosureDef<'db>> {
+        self.lexical_site(site).closure_region.closure()
+    }
+
+    /// Resumes the immutable lexical authority captured in `site`: restores
+    /// variable lookup node, `with` frame chain, closure region (`Arguments`
+    /// when the closure has already closed so its sealed row cannot widen),
+    /// and pushes `site.enclosing_expr` onto `expr_stack`.
+    pub(super) fn enter_lexical_site_env(&mut self, site_id: SiteId) -> SavedLexicalEnv<'db> {
+        let site = self.lexical_sites[site_id.0 as usize].clone();
+        let prev_var_node = std::mem::replace(&mut self.current_var_node, site.var_node);
+        let prev_expr_stack_len = self.expr_stack.len();
+        let prev_resumed = self.resumed_region.take();
+        let prev_loop_stack = std::mem::take(&mut self.loop_stack);
+        if let Some(loop_target) = site.loop_target {
+            self.loop_stack.push(loop_target);
+        }
+        let mut swapped_closure_env = None;
+        let mut saved_with_frames = None;
+        if let Some(def) = site.closure_region.closure()
             && self
                 .closure_stack
                 .last()
@@ -1532,26 +1922,87 @@ impl<'db> TyCheckEnv<'db> {
                 .remove(&def.expr)
                 .expect("a checked closure keeps its effect environment");
             let enclosing = std::mem::replace(&mut self.effect_env, env);
-            self.late_closure = Some((def, enclosing));
+            self.resumed_region = Some((CallRegion::Arguments(def), enclosing));
+            swapped_closure_env = Some(def);
+        } else if let Some((region, enclosing)) = prev_resumed {
+            self.resumed_region = Some((region, enclosing));
         }
-        self.effect_env.reopen_with_frames(site.frames.clone());
+        let reopened_frames = if self.effect_env.frame_count() == 1 {
+            self.effect_env
+                .reopen_frame_chain(&self.effect_frame_nodes, site.effect_frame);
+            true
+        } else if swapped_closure_env.is_none() {
+            // Re-entering a different site while an outer `with` frame is open:
+            // save and restore the current `with` chain cleanly.
+            let saved = self
+                .effect_env
+                .capture_with_frames(&mut self.effect_frame_nodes);
+            saved_with_frames = Some(saved);
+            self.effect_env.close_with_frames();
+            self.effect_env
+                .reopen_frame_chain(&self.effect_frame_nodes, site.effect_frame);
+            true
+        } else {
+            false
+        };
+        if let Some(enclosing_expr) = site.enclosing_expr {
+            self.expr_stack.push(enclosing_expr);
+        }
+        SavedLexicalEnv {
+            prev_var_node,
+            prev_expr_stack_len,
+            swapped_closure_env,
+            prev_loop_stack,
+            reopened_frames,
+            saved_with_frames,
+        }
     }
 
-    pub(super) fn leave_call_site(&mut self) {
-        self.effect_env.close_with_frames();
-        if let Some((def, enclosing)) = self.late_closure.take() {
+    pub(super) fn leave_lexical_site_env(&mut self, saved: SavedLexicalEnv<'db>) {
+        self.expr_stack.truncate(saved.prev_expr_stack_len);
+        self.loop_stack = saved.prev_loop_stack;
+        if saved.reopened_frames {
+            self.effect_env.close_with_frames();
+            if let Some(prev_frames) = saved.saved_with_frames {
+                self.effect_env
+                    .reopen_frame_chain(&self.effect_frame_nodes, prev_frames);
+            }
+        }
+        if saved.swapped_closure_env.is_some()
+            && let Some((CallRegion::Arguments(def), enclosing)) = self.resumed_region.take()
+        {
             let env = std::mem::replace(&mut self.effect_env, enclosing);
             self.closure_envs.insert(def.expr, env);
         }
+        self.current_var_node = saved.prev_var_node;
     }
 
     /// The checked closure a deferred call being resolved is in.
     pub(super) fn late_closure(&self) -> Option<ClosureDef<'db>> {
-        self.late_closure.as_ref().map(|(def, _)| *def)
+        match &self.resumed_region {
+            Some((CallRegion::Arguments(def), _)) => Some(*def),
+            _ => None,
+        }
     }
 
     pub(super) fn in_closure(&self) -> bool {
         !self.closure_stack.is_empty()
+    }
+
+    pub(super) fn set_active_call_params(
+        &mut self,
+        active: Option<(ExprId, Vec<super::callable::CallParam<'db>>)>,
+    ) -> Option<(ExprId, Vec<super::callable::CallParam<'db>>)> {
+        std::mem::replace(&mut self.active_call_params, active)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn active_call_params(
+        &self,
+    ) -> Option<(ExprId, &[super::callable::CallParam<'db>])> {
+        self.active_call_params
+            .as_ref()
+            .map(|(expr, params)| (*expr, params.as_slice()))
     }
 
     /// Whether the body is a `Drop::drop`, which declares no effects.
@@ -1572,22 +2023,52 @@ impl<'db> TyCheckEnv<'db> {
         std::mem::take(&mut self.access_captures)
     }
 
-    /// Whether `binding`, used in the innermost closure being checked, is
+    fn innermost_closure_boundary(&self) -> Option<usize> {
+        match &self.resumed_region {
+            Some((CallRegion::Arguments(def), _)) => self.closure_boundaries.get(def).copied(),
+            _ => self
+                .closure_stack
+                .last()
+                .map(|active| active.boundary_block_idx),
+        }
+    }
+
+    /// Whether `binding`, used in the innermost closure being checked (or in a
+    /// delayed argument of a closed closure under `CallRegion::Arguments`), is
     /// one of its captures.
     pub(super) fn binding_is_capture(&self, binding: LocalBinding<'db>) -> bool {
-        self.closure_stack.last().is_some_and(|active| {
+        self.innermost_closure_boundary().is_some_and(|boundary| {
             self.binding_block_idx
                 .get(&binding)
-                .is_some_and(|&idx| idx <= active.boundary_block_idx)
+                .is_some_and(|&idx| idx <= boundary)
         })
     }
 
     /// Records `binding`, of type `ty`, as a capture of every closure being
-    /// checked that it is outside of.
+    /// checked (or resumed via `CallRegion::Arguments`) that it is outside of.
     pub(super) fn record_capture(&mut self, binding: LocalBinding<'db>, ty: TyId<'db>) {
         let Some(&binding_block_idx) = self.binding_block_idx.get(&binding) else {
             return;
         };
+        if let Some((CallRegion::Arguments(mut def), _)) = self
+            .resumed_region
+            .as_ref()
+            .map(|(region, _)| (*region, ()))
+        {
+            loop {
+                if let Some(&boundary) = self.closure_boundaries.get(&def)
+                    && binding_block_idx <= boundary
+                    && let Some(info) = self.closure_infos[def.expr].as_mut()
+                    && !info.captures.iter().any(|c| c.binding == binding)
+                {
+                    info.captures.push(ClosureCapture { binding, ty });
+                }
+                match self.closure_parents.get(&def).copied().flatten() {
+                    Some(parent) => def = parent,
+                    None => break,
+                }
+            }
+        }
         for active in &mut self.closure_stack {
             if binding_block_idx <= active.boundary_block_idx {
                 active.captures.entry(binding).or_insert(ty);
@@ -1732,9 +2213,41 @@ impl<'db> TyCheckEnv<'db> {
     /// The binding `name` names at this point of the body, if a binding has
     /// it.
     pub(super) fn visible_binding(&self, name: IdentId<'db>) -> Option<LocalBinding<'db>> {
-        (0..=self.current_block_idx())
-            .rev()
-            .find_map(|idx| self.get_block(idx).lookup_var(name))
+        self.lookup_var_at_node(self.current_var_node, name, None)
+    }
+
+    pub(super) fn lookup_var_at_node(
+        &self,
+        mut node_id: VarNodeId,
+        var: IdentId<'db>,
+        ref_frame: Option<usize>,
+    ) -> Option<LocalBinding<'db>> {
+        loop {
+            let node = &self.var_nodes[node_id.0 as usize];
+            if let Some((name, bind_frame, binding)) = node.binding
+                && name == var
+            {
+                let compatible = match (ref_frame, bind_frame) {
+                    (Some(r), Some(b)) => r == b,
+                    _ => true,
+                };
+                if compatible {
+                    return Some(binding);
+                }
+            }
+            match node.parent {
+                Some(parent) => node_id = parent,
+                None => return None,
+            }
+        }
+    }
+
+    pub(super) fn current_var_node(&self) -> VarNodeId {
+        self.current_var_node
+    }
+
+    pub(super) fn var_node(&self, id: VarNodeId) -> &VarNode<'db> {
+        &self.var_nodes[id.0 as usize]
     }
 
     /// Flushes all pending variable bindings into the current variable
@@ -1748,6 +2261,15 @@ impl<'db> TyCheckEnv<'db> {
         let pending: Vec<_> = self.pending_vars.drain().collect();
         for (name, binding) in pending {
             let frame_id = self.binding_quote_frame(binding);
+            let scope = self.scope();
+            let owns_scope = self.var_nodes[self.current_var_node.0 as usize].owns_scope;
+            self.push_var_node(
+                Some(self.current_var_node),
+                scope,
+                owns_scope,
+                block_idx,
+                Some((name, frame_id, binding)),
+            );
             self.var_env
                 .last_mut()
                 .unwrap()
@@ -1798,11 +2320,11 @@ impl<'db> TyCheckEnv<'db> {
             .collect()
     }
 
-    pub(super) fn register_pending_effects(&mut self, pending: PendingEffects<'db>) {
+    pub(super) fn register_pending_effects(&mut self, pending: PendingEffects) {
         self.deferred.push(DeferredTask::Effects(pending))
     }
 
-    pub(super) fn take_pending_effects(&mut self) -> Vec<PendingEffects<'db>> {
+    pub(super) fn take_pending_effects(&mut self) -> Vec<PendingEffects> {
         let mut effects = Vec::new();
         self.deferred.retain(|task| match task {
             DeferredTask::Effects(pending) => {
@@ -1852,7 +2374,7 @@ impl<'db> TyCheckEnv<'db> {
     /// Whether a method call in `closure`'s body waits to resolve.
     pub(super) fn has_pending_method_in(&self, closure: ClosureDef<'db>) -> bool {
         self.deferred.iter().any(|task| {
-            matches!(task, DeferredTask::Method(pending) if pending.site.closure == Some(closure))
+            matches!(task, DeferredTask::Method(pending) if self.site_closure(pending.site) == Some(closure))
         })
     }
 
@@ -2061,15 +2583,31 @@ impl<'db> TyCheckEnv<'db> {
     }
 
     pub(crate) fn scope(&self) -> ScopeId<'db> {
-        self.var_env.last().unwrap().scope
+        self.var_nodes[self.current_var_node.0 as usize].scope
     }
 
     pub(super) fn current_block_idx(&self) -> usize {
-        self.var_env.last().unwrap().idx
+        self.var_nodes[self.current_var_node.0 as usize].block_idx
     }
 
-    pub(super) fn get_block(&self, idx: usize) -> &BlockEnv<'db> {
-        &self.var_env[idx]
+    pub(super) fn lookup_var_in_current_block(
+        &self,
+        name: IdentId<'db>,
+    ) -> Option<LocalBinding<'db>> {
+        let cur_block = self.current_block_idx();
+        let mut node_id = self.current_var_node;
+        loop {
+            let node = &self.var_nodes[node_id.0 as usize];
+            if node.block_idx != cur_block {
+                return None;
+            }
+            if let Some((bname, _, binding)) = node.binding
+                && bname == name
+            {
+                return Some(binding);
+            }
+            node_id = node.parent?;
+        }
     }
 
     pub(super) fn take_deferred_tasks(&mut self) -> Vec<DeferredTask<'db>> {
@@ -2297,19 +2835,25 @@ impl<'db> TyChecker<'db> {
 }
 
 pub(super) struct BlockEnv<'db> {
+    #[allow(dead_code)]
     pub(super) scope: ScopeId<'db>,
+    #[allow(dead_code)]
     pub(super) owns_scope: bool,
     pub(super) vars: FxHashMap<IdentId<'db>, Vec<(Option<usize>, LocalBinding<'db>)>>,
+    #[allow(dead_code)]
     idx: usize,
+    prev_var_node: VarNodeId,
 }
 
 impl<'db> BlockEnv<'db> {
+    #[allow(dead_code)]
     pub(super) fn lookup_var(&self, var: IdentId<'db>) -> Option<LocalBinding<'db>> {
         self.vars
             .get(&var)
             .and_then(|entries| entries.last().map(|(_, b)| *b))
     }
 
+    #[allow(dead_code)]
     pub(super) fn lookup_var_for_frame(
         &self,
         var: IdentId<'db>,
@@ -2328,12 +2872,13 @@ impl<'db> BlockEnv<'db> {
             })
     }
 
-    fn new(scope: ScopeId<'db>, idx: usize, owns_scope: bool) -> Self {
+    fn new(scope: ScopeId<'db>, idx: usize, owns_scope: bool, prev_var_node: VarNodeId) -> Self {
         Self {
             scope,
             owns_scope,
             vars: FxHashMap::default(),
             idx,
+            prev_var_node,
         }
     }
 
@@ -3043,23 +3588,116 @@ impl<'db> TyFolder<'db> for Prober<'db, '_> {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) struct VarNodeId(pub(super) u32);
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VarNode<'db> {
+    pub(super) parent: Option<VarNodeId>,
+    pub(super) scope: ScopeId<'db>,
+    pub(super) owns_scope: bool,
+    pub(super) block_idx: usize,
+    pub(super) binding: Option<(IdentId<'db>, Option<usize>, LocalBinding<'db>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) struct SiteId(pub(super) u32);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum CallRegion<'db> {
+    Body,
+    Lexical(ClosureDef<'db>),
+    Arguments(ClosureDef<'db>),
+    #[allow(dead_code)]
+    Extending(ClosureDef<'db>),
+}
+
+impl<'db> CallRegion<'db> {
+    pub(super) fn closure(self) -> Option<ClosureDef<'db>> {
+        match self {
+            Self::Body => None,
+            Self::Lexical(def) | Self::Arguments(def) | Self::Extending(def) => Some(def),
+        }
+    }
+}
+
+/// Persistent cactus-stack node capturing complete lexical authority at an AST
+/// site (4-byte `SiteId`).
+#[derive(Clone, Debug)]
+pub(super) struct LexicalSite<'db> {
+    #[allow(dead_code)]
+    pub(super) parent: Option<SiteId>,
+    #[allow(dead_code)]
+    pub(super) scope: ScopeId<'db>,
+    #[allow(dead_code)]
+    pub(super) quote_origin: Option<crate::hir_def::QuotedPathOrigin<'db>>,
+    pub(super) var_node: VarNodeId,
+    pub(super) effect_frame: Option<keyed_effect_env::EffectFrameNodeId>,
+    pub(super) closure_region: CallRegion<'db>,
+    pub(super) enclosing_expr: Option<ExprId>,
+    pub(super) expected_return: TyId<'db>,
+    pub(super) projection_shape: Option<Shape<'db>>,
+    pub(super) explicit_yields: bool,
+    pub(super) loop_target: Option<StmtId>,
+    pub(super) overflow: crate::analysis::semantic::Overflow,
+    #[allow(dead_code)]
+    pub(super) in_unsafe: bool,
+}
+
+pub(super) struct SavedLexicalEnv<'db> {
+    prev_var_node: VarNodeId,
+    prev_expr_stack_len: usize,
+    swapped_closure_env: Option<ClosureDef<'db>>,
+    prev_loop_stack: Vec<StmtId>,
+    reopened_frames: bool,
+    saved_with_frames: Option<Option<keyed_effect_env::EffectFrameNodeId>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ContextNeed {
+    ContextIndependent,
+    NeedsCallbackShape,
+    NeedsLiteralBytesHint,
+    NeedsTypeValueHint,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ArgSlot {
+    Unchecked {
+        expr: ExprId,
+        site: SiteId,
+        need: ContextNeed,
+    },
+    Checked {
+        expr: ExprId,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum EntailedArgContext<'db> {
+    Callback(ClosureExpectation<'db>),
+    TypeValue(TyId<'db>),
+    LiteralBytes(TyId<'db>),
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct PendingMethod<'db> {
     pub expr: crate::core::hir_def::ExprId,
     pub recv_ty: TyId<'db>,
     pub method_name: crate::core::hir_def::IdentId<'db>,
     pub candidates: Vec<PendingMethodCandidate<'db>>,
+    pub arg_slots: Vec<ArgSlot>,
     pub span: DynLazySpan<'db>,
-    pub site: CallSite<'db>,
+    pub site: SiteId,
 }
 
 /// A call or loop whose callee has a row inference can't yet expand, such as
 /// one of `S<P>` with `P` an open string literal. Its effects resolve once
 /// the row's instance is known, at its call site.
 #[derive(Debug, Clone)]
-pub(super) struct PendingEffects<'db> {
+pub(super) struct PendingEffects {
     pub target: PendingEffectsTarget,
-    pub site: CallSite<'db>,
+    pub site: SiteId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -3068,13 +3706,11 @@ pub(super) enum PendingEffectsTarget {
     Loop(StmtId),
 }
 
-/// Where a call is checked, for one resolved later to take its effects
-/// there: the frames of the `with` blocks it is under, and the closure whose
-/// body it is in.
+/// Where a call is checked, replaced by [`LexicalSite`].
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(super) struct CallSite<'db> {
-    frames: Vec<keyed_effect_env::EffectFrame<'db>>,
-    pub closure: Option<ClosureDef<'db>>,
+    _unused: std::marker::PhantomData<&'db ()>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3100,7 +3736,7 @@ pub(super) struct PendingNegation {
 pub(super) enum DeferredTask<'db> {
     Obligation(TraitObligation<'db>),
     Method(PendingMethod<'db>),
-    Effects(PendingEffects<'db>),
+    Effects(PendingEffects),
     Negation(PendingNegation),
     TypeEquality(TypeEquality<'db>),
 }
