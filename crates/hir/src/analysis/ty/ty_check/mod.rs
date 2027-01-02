@@ -29,6 +29,57 @@ pub use self::contract::{
 pub(crate) use self::contract::{contract_field_slot, eval_msg_variant_selector};
 pub(crate) use self::env::{func_declared_bounds, func_signature};
 pub use self::path::RecordLike;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckerMetrics {
+    pub body_passes: usize,
+    pub expr_visits: usize,
+    pub candidate_probes: usize,
+    pub task_steps: usize,
+    pub method_steps: usize,
+    pub task_requeues: usize,
+    pub forced_effects: usize,
+    pub arg_slot_commits: usize,
+    pub pruned_candidates: usize,
+    pub unify_events: usize,
+}
+
+thread_local! {
+    static CHECKER_METRICS_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CHECKER_METRICS: std::cell::Cell<CheckerMetrics> = const {
+        std::cell::Cell::new(CheckerMetrics {
+            body_passes: 0,
+            expr_visits: 0,
+            candidate_probes: 0,
+            task_steps: 0,
+            method_steps: 0,
+            task_requeues: 0,
+            forced_effects: 0,
+            arg_slot_commits: 0,
+            pruned_candidates: 0,
+            unify_events: 0,
+        })
+    };
+}
+
+pub fn set_checker_metrics_enabled(enabled: bool) {
+    CHECKER_METRICS_ENABLED.with(|flag| flag.set(enabled));
+}
+
+pub fn take_checker_metrics() -> CheckerMetrics {
+    CHECKER_METRICS.with(std::cell::Cell::take)
+}
+
+#[inline]
+pub(super) fn record_metric(f: impl FnOnce(&mut CheckerMetrics)) {
+    if CHECKER_METRICS_ENABLED.with(std::cell::Cell::get) {
+        CHECKER_METRICS.with(|cell| {
+            let mut m = cell.get();
+            f(&mut m);
+            cell.set(m);
+        });
+    }
+}
 use crate::analysis::name_resolution::{ResolvedVariant, is_scope_visible_from};
 pub use crate::analysis::ty::AddressSpace;
 use crate::analysis::ty::adt_def::AdtRef;
@@ -2623,6 +2674,7 @@ impl<'a, 'db> TrialContext<'a, 'db> {
         (receiver, generic_args, call_args): PendingCallParts<'db>,
         candidate: env::PendingMethodCandidate<'db>,
     ) -> CandidateFit<'db> {
+        record_metric(|m| m.candidate_probes += 1);
         let db = self.db;
         let body = self.env.body();
         let scope = self.env.scope();
@@ -2893,6 +2945,7 @@ impl<'db> TyChecker<'db> {
     }
 
     fn run(&mut self) {
+        record_metric(|m| m.body_passes += 1);
         self.check_effect_param_keys_resolve();
         self.check_own_param_types();
         self.check_param_effect_names();
@@ -4083,6 +4136,9 @@ impl<'db> TyChecker<'db> {
 
     fn drain_unifier_wakeups(&mut self) {
         let events: Vec<_> = self.table.drain_unify_events().collect();
+        if !events.is_empty() {
+            record_metric(|m| m.unify_events += events.len());
+        }
         for event in events {
             match event {
                 crate::analysis::ty::unify::UnifyEvent::Bound(key) => {
@@ -4779,6 +4835,16 @@ impl<'db> TyChecker<'db> {
                 break;
             };
 
+            record_metric(|m| {
+                m.task_steps += 1;
+                if matches!(
+                    task,
+                    scheduler::ScheduledTask::Method(_) | scheduler::ScheduledTask::LateMethod(_)
+                ) {
+                    m.method_steps += 1;
+                }
+            });
+
             let mut parked_task: Option<scheduler::ScheduledTask<'db>> = None;
             let mut self_progressed = false;
             match task {
@@ -4818,6 +4884,9 @@ impl<'db> TyChecker<'db> {
                         let selection = self
                             .select_pending_candidates(&pending, recv_ty, expr_ty, parts, fallback);
                         if !fallback && !selection.pruned_indices.is_empty() {
+                            record_metric(|m| {
+                                m.pruned_candidates += selection.pruned_indices.len()
+                            });
                             Self::prune_pending_candidates(&mut pending, &selection.pruned_indices);
                         }
                         if selection.blocked {
@@ -4868,6 +4937,7 @@ impl<'db> TyChecker<'db> {
                         self.drain_unifier_wakeups();
                         if let Some(task) = parked_task {
                             let (vars, exprs, closure_watch) = self.collect_task_watches(&task);
+                            record_metric(|m| m.task_requeues += 1);
                             self.env
                                 .scheduler
                                 .park(id, task, vars, exprs, closure_watch, false);
@@ -4913,6 +4983,7 @@ impl<'db> TyChecker<'db> {
                         self.drain_unifier_wakeups();
                         if let Some(task) = parked_task {
                             let (vars, exprs, closure_watch) = self.collect_task_watches(&task);
+                            record_metric(|m| m.task_requeues += 1);
                             self.env
                                 .scheduler
                                 .park(id, task, vars, exprs, closure_watch, false);
@@ -4953,6 +5024,7 @@ impl<'db> TyChecker<'db> {
                         self.drain_unifier_wakeups();
                         if let Some(task) = parked_task {
                             let (vars, exprs, closure_watch) = self.collect_task_watches(&task);
+                            record_metric(|m| m.task_requeues += 1);
                             self.env
                                 .scheduler
                                 .park(id, task, vars, exprs, closure_watch, false);
@@ -5009,6 +5081,7 @@ impl<'db> TyChecker<'db> {
                         self.drain_unifier_wakeups();
                         if let Some(task) = parked_task {
                             let (vars, exprs, closure_watch) = self.collect_task_watches(&task);
+                            record_metric(|m| m.task_requeues += 1);
                             self.env
                                 .scheduler
                                 .park(id, task, vars, exprs, closure_watch, false);
@@ -5061,6 +5134,7 @@ impl<'db> TyChecker<'db> {
                         self.drain_unifier_wakeups();
                         if let Some(task) = parked_task {
                             let (vars, exprs, closure_watch) = self.collect_task_watches(&task);
+                            record_metric(|m| m.task_requeues += 1);
                             self.env
                                 .scheduler
                                 .park(id, task, vars, exprs, closure_watch, false);
@@ -5098,6 +5172,7 @@ impl<'db> TyChecker<'db> {
                         self.drain_unifier_wakeups();
                         if let Some(task) = parked_task {
                             let (vars, exprs, closure_watch) = self.collect_task_watches(&task);
+                            record_metric(|m| m.task_requeues += 1);
                             self.env
                                 .scheduler
                                 .park(id, task, vars, exprs, closure_watch, false);
@@ -5148,6 +5223,7 @@ impl<'db> TyChecker<'db> {
                         self.drain_unifier_wakeups();
                         if let Some(task) = parked_task {
                             let (vars, exprs, closure_watch) = self.collect_task_watches(&task);
+                            record_metric(|m| m.task_requeues += 1);
                             self.env
                                 .scheduler
                                 .park(id, task, vars, exprs, closure_watch, false);
@@ -5188,6 +5264,7 @@ impl<'db> TyChecker<'db> {
                         self.drain_unifier_wakeups();
                         if let Some(task) = parked_task {
                             let (vars, exprs, closure_watch) = self.collect_task_watches(&task);
+                            record_metric(|m| m.task_requeues += 1);
                             self.env
                                 .scheduler
                                 .park(id, task, vars, exprs, closure_watch, false);
@@ -5261,6 +5338,7 @@ impl<'db> TyChecker<'db> {
 
             if let Some(task) = parked_task {
                 let (vars, exprs, closure_watch) = self.collect_task_watches(&task);
+                record_metric(|m| m.task_requeues += 1);
                 self.env
                     .scheduler
                     .park(id, task, vars, exprs, closure_watch, self_progressed);
@@ -5438,6 +5516,7 @@ impl<'db> TyChecker<'db> {
             self.check_expr(expr, hint);
             self.leave_lexical_site(saved);
             *slot = env::ArgSlot::Checked { expr };
+            record_metric(|m| m.arg_slot_commits += 1);
             self.env.wake_expr(expr);
             progressed = true;
         }
@@ -6759,17 +6838,17 @@ impl<'db> TyChecker<'db> {
                 let Some(LocalBinding::Local { .. }) = self.env.pat_binding(pat) else {
                     return;
                 };
-                if let Some(ident) = path.as_ident(self.db) {
-                    if self.env.lookup_var_in_current_block(ident).is_none() {
-                        let binding = LocalBinding::local(
-                            pat,
-                            matches!(
-                                self.binding_marker(pat, *marker),
-                                BindingMarker::Var | BindingMarker::Mut
-                            ),
-                        );
-                        self.env.register_pending_binding(ident, binding);
-                    }
+                if let Some(ident) = path.as_ident(self.db)
+                    && self.env.lookup_var_in_current_block(ident).is_none()
+                {
+                    let binding = LocalBinding::local(
+                        pat,
+                        matches!(
+                            self.binding_marker(pat, *marker),
+                            BindingMarker::Var | BindingMarker::Mut
+                        ),
+                    );
+                    self.env.register_pending_binding(ident, binding);
                 }
             }
             Pat::Tuple(pats) | Pat::PathTuple(_, pats) => {

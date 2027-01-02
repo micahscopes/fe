@@ -1259,7 +1259,7 @@ fn first(xs: ref [u256; 2]) -> u256 {
 }
 
 fn entry() -> u256 {
-    first([10, 20])
+    first(xs: [10, 20])
 }
 "#,
     );

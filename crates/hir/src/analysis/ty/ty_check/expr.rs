@@ -537,6 +537,7 @@ impl<'db> TyChecker<'db> {
         expected: TyId<'db>,
         result_discarded: bool,
     ) -> ExprProp<'db> {
+        super::record_metric(|m| m.expr_visits += 1);
         let Partial::Present(expr_data) = self.env.expr_data(expr) else {
             let typed = ExprProp::invalid(self.db);
             self.env.type_expr(expr, typed.clone());
@@ -3773,6 +3774,9 @@ impl<'db> TyChecker<'db> {
         pending: &PendingEffects,
         force: bool,
     ) -> bool {
+        if force {
+            super::record_metric(|m| m.forced_effects += 1);
+        }
         let callables: Vec<_> = match pending.target {
             PendingEffectsTarget::Call(expr) => {
                 self.env.callable_expr(expr).into_iter().cloned().collect()
@@ -5296,6 +5300,7 @@ impl<'db> TyChecker<'db> {
                 self.check_expr_unknown(expr);
                 self.leave_lexical_site(saved);
                 *slot = super::env::ArgSlot::Checked { expr };
+                super::record_metric(|m| m.arg_slot_commits += 1);
             } else {
                 *slot = super::env::ArgSlot::Unchecked { expr, site, need };
             }

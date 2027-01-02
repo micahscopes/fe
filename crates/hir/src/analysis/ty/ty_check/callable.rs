@@ -1629,6 +1629,7 @@ impl<'db> CallArg<'db> {
                 tc.reflected_type_input = previous;
                 tc.leave_lexical_site(saved);
                 *slot = super::env::ArgSlot::Checked { expr };
+                super::record_metric(|m| m.arg_slot_commits += 1);
                 prop
             }
         };

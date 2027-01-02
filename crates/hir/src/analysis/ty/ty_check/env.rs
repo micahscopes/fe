@@ -2262,10 +2262,7 @@ impl<'db> TyCheckEnv<'db> {
                     return Some(binding);
                 }
             }
-            match node.parent {
-                Some(parent) => node_id = parent,
-                None => return None,
-            }
+            node_id = node.parent?;
         }
     }
 
@@ -2509,7 +2506,6 @@ impl<'db> TyCheckEnv<'db> {
             .push(super::scheduler::ScheduledTask::Negation(pending))
     }
 
-    #[allow(dead_code)]
     pub(super) fn take_pending_negation(&mut self, expr: ExprId) {
         self.scheduler.take_negation(expr);
     }
@@ -2981,32 +2977,6 @@ pub(super) struct BlockEnv<'db> {
 }
 
 impl<'db> BlockEnv<'db> {
-    #[allow(dead_code)]
-    pub(super) fn lookup_var(&self, var: IdentId<'db>) -> Option<LocalBinding<'db>> {
-        self.vars
-            .get(&var)
-            .and_then(|entries| entries.last().map(|(_, b)| *b))
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn lookup_var_for_frame(
-        &self,
-        var: IdentId<'db>,
-        ref_frame: Option<usize>,
-    ) -> Option<LocalBinding<'db>> {
-        self.vars
-            .get(&var)?
-            .iter()
-            .rev()
-            .find_map(|&(bind_frame, binding)| {
-                let compatible = match (ref_frame, bind_frame) {
-                    (Some(r), Some(b)) => r == b,
-                    _ => true,
-                };
-                compatible.then_some(binding)
-            })
-    }
-
     fn new(scope: ScopeId<'db>, idx: usize, owns_scope: bool, prev_var_node: VarNodeId) -> Self {
         Self {
             scope,
@@ -3842,13 +3812,6 @@ pub(super) enum PendingEffectsTarget {
     Loop(StmtId),
 }
 
-/// Where a call is checked, replaced by [`LexicalSite`].
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub(super) struct CallSite<'db> {
-    _unused: std::marker::PhantomData<&'db ()>,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PendingMethodCandidate<'db> {
     pub refinements: Option<crate::analysis::ty::canonical::KindRefinements<'db>>,
@@ -3957,16 +3920,6 @@ pub(super) struct PendingMutDemand<'db> {
     pub kind: MutDemandKind,
     pub result_ty: TyId<'db>,
     pub site: SiteId,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub(super) enum DeferredTask<'db> {
-    Obligation(TraitObligation<'db>),
-    Method(PendingMethod<'db>),
-    Effects(PendingEffects),
-    Negation(PendingNegation),
-    TypeEquality(TypeEquality<'db>),
 }
 
 #[derive(Debug, Clone)]
