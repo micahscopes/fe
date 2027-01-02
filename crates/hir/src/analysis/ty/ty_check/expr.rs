@@ -5862,6 +5862,7 @@ impl<'db> TyChecker<'db> {
                     // A call reports a direct `Drop::drop` as it finishes.
                     if !is_call_callee {
                         self.check_drop_call(expr, callable.callable_def);
+                        self.env.register_callable(expr, callable.clone());
                     }
 
                     self.env

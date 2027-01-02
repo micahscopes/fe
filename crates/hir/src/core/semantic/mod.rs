@@ -3844,10 +3844,7 @@ impl<'db> WherePredicateBoundView<'db> {
     }
 
     /// Lower this bound into a semantic trait instance using the predicate's subject type.
-    pub(in crate::core) fn as_trait_inst(
-        self,
-        db: &'db dyn HirAnalysisDb,
-    ) -> Option<TraitInstId<'db>> {
+    pub(crate) fn as_trait_inst(self, db: &'db dyn HirAnalysisDb) -> Option<TraitInstId<'db>> {
         let subject = self.pred.subject_ty(db)?;
         let owner_item = ItemKind::from(self.pred.clause.owner);
         let assumptions = header_constraints_for(db, owner_item);
@@ -5929,7 +5926,7 @@ impl<'db> TraitAssocTypeView<'db> {
     }
 
     /// Raw bounds for this associated type (HIR). Prefer semantic checks where possible.
-    pub(in crate::core) fn bounds_raw(self, db: &'db dyn HirDb) -> &'db [TypeBound<'db>] {
+    pub(crate) fn bounds_raw(self, db: &'db dyn HirDb) -> &'db [TypeBound<'db>] {
         &self.decl(db).bounds
     }
 

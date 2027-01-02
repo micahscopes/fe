@@ -3,7 +3,7 @@ use salsa::SalsaValue;
 use crate::analysis::HirAnalysisDb;
 use crate::analysis::semantic::{SemanticInstanceKey, instance::row_expansion_for_key};
 use crate::analysis::ty::corelib::{
-    AssetIntrinsic, CtfeExternIntrinsic, ctfe_extern_intrinsic_kind,
+    AssetIntrinsic, CtfeExternIntrinsic, ReflectIntrinsic, ctfe_extern_intrinsic_kind,
 };
 use crate::analysis::ty::diagnostics::{BodyDiag, FuncBodyDiag};
 use crate::analysis::ty::effects::{EffectKeyKind, rows::RowExpansion};
@@ -22,30 +22,56 @@ use crate::span::DynLazySpan;
 pub struct EvalCaps {
     pub reflect: bool,
     pub assets: bool,
+    pub bodies: bool,
 }
 
 impl EvalCaps {
     pub const NONE: Self = Self {
         reflect: false,
         assets: false,
+        bodies: false,
     };
     pub const REFLECT: Self = Self {
         reflect: true,
         assets: false,
+        bodies: false,
     };
     pub const ASSETS: Self = Self {
         reflect: false,
         assets: true,
+        bodies: false,
     };
     pub const REFLECT_AND_ASSETS: Self = Self {
         reflect: true,
         assets: true,
+        bodies: false,
+    };
+    pub const BODIES: Self = Self {
+        reflect: false,
+        assets: false,
+        bodies: true,
+    };
+    pub const REFLECT_AND_BODIES: Self = Self {
+        reflect: true,
+        assets: false,
+        bodies: true,
+    };
+    pub const ASSETS_AND_BODIES: Self = Self {
+        reflect: false,
+        assets: true,
+        bodies: true,
+    };
+    pub const REFLECT_ASSETS_BODIES: Self = Self {
+        reflect: true,
+        assets: true,
+        bodies: true,
     };
 
     pub const fn merge(self, other: Self) -> Self {
         Self {
             reflect: self.reflect || other.reflect,
             assets: self.assets || other.assets,
+            bodies: self.bodies || other.bodies,
         }
     }
 }
@@ -69,15 +95,27 @@ pub enum EvalProfile {
     Assets,
     /// Combined compile-time reflection and manifest asset-opening profile.
     ReflectAndAssets,
+    /// Compile-time checked-body inspection profile (`core::reflect::Bodies`).
+    Bodies,
+    /// Combined reflection and checked-body inspection profile.
+    ReflectAndBodies,
+    /// Combined asset-opening and checked-body inspection profile.
+    AssetsAndBodies,
+    /// Combined reflection, asset-opening, and checked-body inspection profile.
+    ReflectAssetsBodies,
 }
 
 impl EvalProfile {
     pub const fn from_caps(caps: EvalCaps) -> Self {
-        match (caps.reflect, caps.assets) {
-            (false, false) => Self::PureType,
-            (true, false) => Self::Reflect,
-            (false, true) => Self::Assets,
-            (true, true) => Self::ReflectAndAssets,
+        match (caps.reflect, caps.assets, caps.bodies) {
+            (false, false, false) => Self::PureType,
+            (true, false, false) => Self::Reflect,
+            (false, true, false) => Self::Assets,
+            (true, true, false) => Self::ReflectAndAssets,
+            (false, false, true) => Self::Bodies,
+            (true, false, true) => Self::ReflectAndBodies,
+            (false, true, true) => Self::AssetsAndBodies,
+            (true, true, true) => Self::ReflectAssetsBodies,
         }
     }
 
@@ -87,6 +125,10 @@ impl EvalProfile {
             Self::Reflect => EvalCaps::REFLECT,
             Self::Assets => EvalCaps::ASSETS,
             Self::ReflectAndAssets => EvalCaps::REFLECT_AND_ASSETS,
+            Self::Bodies => EvalCaps::BODIES,
+            Self::ReflectAndBodies => EvalCaps::REFLECT_AND_BODIES,
+            Self::AssetsAndBodies => EvalCaps::ASSETS_AND_BODIES,
+            Self::ReflectAssetsBodies => EvalCaps::REFLECT_ASSETS_BODIES,
         }
     }
 
@@ -100,11 +142,16 @@ impl EvalProfile {
         self.caps().assets
     }
 
-    /// Returns `true` when this profile allows inspecting `Type` values or
-    /// reading manifest assets, which breaks `PureType` parametricity and
-    /// requires gating on closed types.
+    /// Returns `true` when this profile grants checked function body inspection.
+    pub const fn allows_bodies(self) -> bool {
+        self.caps().bodies
+    }
+
+    /// Returns `true` when this profile allows inspecting `Type` values,
+    /// reading manifest assets, or inspecting checked bodies, which breaks
+    /// `PureType` parametricity and requires gating on closed types.
     pub const fn is_inspecting(self) -> bool {
-        self.allows_reflection() || self.allows_assets()
+        self.allows_reflection() || self.allows_assets() || self.allows_bodies()
     }
 
     pub const fn name(self) -> &'static str {
@@ -113,6 +160,10 @@ impl EvalProfile {
             Self::Reflect => "Reflect",
             Self::Assets => "Assets",
             Self::ReflectAndAssets => "Reflect+Assets",
+            Self::Bodies => "Bodies",
+            Self::ReflectAndBodies => "Reflect+Bodies",
+            Self::AssetsAndBodies => "Assets+Bodies",
+            Self::ReflectAssetsBodies => "Reflect+Assets+Bodies",
         }
     }
 }
@@ -250,6 +301,19 @@ impl EvalProfile {
                 CalleeAdmission::UnsupportedEffects
             } else {
                 match ctfe_extern_intrinsic_kind(db, func) {
+                    Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::BodyOf)) => {
+                        if !self.allows_bodies() {
+                            CalleeAdmission::CapabilityDenied {
+                                required: EvalProfile::Bodies,
+                            }
+                        } else if !self.allows_reflection() {
+                            CalleeAdmission::CapabilityDenied {
+                                required: EvalProfile::Reflect,
+                            }
+                        } else {
+                            CalleeAdmission::Executable
+                        }
+                    }
                     Some(CtfeExternIntrinsic::Reflect(_)) => {
                         if self.allows_reflection() {
                             CalleeAdmission::Executable
@@ -289,7 +353,14 @@ impl EvalProfile {
         key: SemanticInstanceKey<'db>,
     ) -> InstanceEffects<'db> {
         match self {
-            Self::PureType | Self::Reflect | Self::Assets | Self::ReflectAndAssets => {
+            Self::PureType
+            | Self::Reflect
+            | Self::Assets
+            | Self::ReflectAndAssets
+            | Self::Bodies
+            | Self::ReflectAndBodies
+            | Self::AssetsAndBodies
+            | Self::ReflectAssetsBodies => {
                 let requirements = match key.owner(db) {
                     BodyOwner::Func(func, mode) => const_fn_requirements(db, func, mode),
                     BodyOwner::Closure { def, .. } => {

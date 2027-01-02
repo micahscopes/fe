@@ -50,6 +50,7 @@ const fn core_spec(
 }
 
 pub(crate) const REFLECT_TRAIT_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "Reflect");
+pub(crate) const BODIES_TRAIT_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "Bodies");
 pub(crate) const CTFE_CAPABILITY_SEAL_SPEC: RegisteredItemSpec =
     core_spec(&["reflect"], "CtfeCapabilitySeal");
 pub(crate) const COMPILE_TIME_SPEC: RegisteredItemSpec = CONST_ROOT_SPEC;
@@ -61,6 +62,26 @@ pub(crate) const MODULE_VIEW_SPEC: RegisteredItemSpec = core_spec(&["reflect"], 
 pub(crate) const KIND_VIEW_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "KindView");
 pub(crate) const CONST_ARG_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "ConstArg");
 pub(crate) const ATTR_VAL_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "AttrVal");
+pub(crate) const FUNC_ITEM_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "FuncItem");
+pub(crate) const PREDICATE_REF_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "PredicateRef");
+pub(crate) const EFFECT_DECL_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "EffectDecl");
+pub(crate) const EFFECT_REQ_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "EffectReq");
+pub(crate) const TRAIT_SELECTION_SPEC: RegisteredItemSpec =
+    core_spec(&["reflect"], "TraitSelection");
+pub(crate) const BODY_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "Body");
+pub(crate) const PARAM_MODE_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "ParamMode");
+pub(crate) const EFFECTIVE_PARAMS_STATUS_SPEC: RegisteredItemSpec =
+    core_spec(&["reflect"], "EffectiveParamsStatus");
+pub(crate) const EFFECT_KEY_KIND_SPEC: RegisteredItemSpec =
+    core_spec(&["reflect"], "EffectKeyKind");
+pub(crate) const EFFECT_MUTABILITY_SPEC: RegisteredItemSpec =
+    core_spec(&["reflect"], "EffectMutability");
+pub(crate) const EFFECT_STATUS_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "EffectStatus");
+pub(crate) const PREDICATE_KIND_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "PredicateKind");
+pub(crate) const TRAIT_SELECTION_STATUS_SPEC: RegisteredItemSpec =
+    core_spec(&["reflect"], "TraitSelectionStatus");
+pub(crate) const IMPL_MEMBER_ORIGIN_SPEC: RegisteredItemSpec =
+    core_spec(&["reflect"], "ImplMemberOrigin");
 pub(crate) const TYPE_KIND_SPEC: RegisteredItemSpec = core_spec(&["reflect"], "TypeKind");
 pub(crate) const ATTR_VALUE_KIND_SPEC: RegisteredItemSpec =
     core_spec(&["reflect"], "AttrValueKind");
@@ -111,6 +132,7 @@ pub(crate) const ASSETS_TRAIT_SPEC: RegisteredItemSpec = core_spec(&["asset"], "
 
 pub(crate) const REQUIRED_CORE_TRAIT_SPECS: &[RegisteredItemSpec] = &[
     REFLECT_TRAIT_SPEC,
+    BODIES_TRAIT_SPEC,
     CTFE_CAPABILITY_SEAL_SPEC,
     SEED_TRAIT_SPEC,
     PARAM_RESULT_TRAIT_SPEC,
@@ -130,6 +152,12 @@ pub(crate) const REQUIRED_CORE_TYPE_SPECS: &[RegisteredItemSpec] = &[
     KIND_VIEW_SPEC,
     CONST_ARG_SPEC,
     ATTR_VAL_SPEC,
+    FUNC_ITEM_SPEC,
+    PREDICATE_REF_SPEC,
+    EFFECT_DECL_SPEC,
+    EFFECT_REQ_SPEC,
+    TRAIT_SELECTION_SPEC,
+    BODY_SPEC,
     TYPE_DESC_SPEC,
     FIELD_DESC_SPEC,
     VARIANT_DESC_SPEC,
@@ -721,6 +749,178 @@ pub(crate) const CONST_ARG_STATUS_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
     ],
 };
 
+pub(crate) const PARAM_MODE_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: PARAM_MODE_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "View",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Mut",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Own",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "MaybeMut",
+            payload: CoreVariantPayload::Unit,
+        },
+    ],
+};
+
+pub(crate) const EFFECTIVE_PARAMS_STATUS_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: EFFECTIVE_PARAMS_STATUS_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "Exact",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "AbstractSpread",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Unavailable",
+            payload: CoreVariantPayload::Unit,
+        },
+    ],
+};
+
+pub(crate) const EFFECT_KEY_KIND_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: EFFECT_KEY_KIND_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "Type",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Trait",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Row",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Unresolved",
+            payload: CoreVariantPayload::Unit,
+        },
+    ],
+};
+
+pub(crate) const EFFECT_MUTABILITY_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: EFFECT_MUTABILITY_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "Read",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Mut",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "MaybeMut",
+            payload: CoreVariantPayload::Unit,
+        },
+    ],
+};
+
+pub(crate) const EFFECT_STATUS_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: EFFECT_STATUS_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "Resolved",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Abstract",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Blocked",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Pending",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Missing",
+            payload: CoreVariantPayload::Unit,
+        },
+    ],
+};
+
+pub(crate) const PREDICATE_KIND_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: PREDICATE_KIND_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "TraitBound",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "KindBound",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Opaque",
+            payload: CoreVariantPayload::Unit,
+        },
+    ],
+};
+
+pub(crate) const TRAIT_SELECTION_STATUS_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: TRAIT_SELECTION_STATUS_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "Selected",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Assumed",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Unavailable",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Pending",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Denied",
+            payload: CoreVariantPayload::Unit,
+        },
+    ],
+};
+
+pub(crate) const IMPL_MEMBER_ORIGIN_ENUM_SPEC: CoreEnumSpec = CoreEnumSpec {
+    item: IMPL_MEMBER_ORIGIN_SPEC,
+    variants: &[
+        CoreVariantSpec {
+            name: "Override",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "InheritedDefault",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Assumed",
+            payload: CoreVariantPayload::Unit,
+        },
+        CoreVariantSpec {
+            name: "Unavailable",
+            payload: CoreVariantPayload::Unit,
+        },
+    ],
+};
+
 pub(crate) const CORE_ENUM_SPECS: &[CoreEnumSpec] = &[
     TYPE_KIND_ENUM_SPEC,
     ATTR_VALUE_KIND_ENUM_SPEC,
@@ -730,6 +930,14 @@ pub(crate) const CORE_ENUM_SPECS: &[CoreEnumSpec] = &[
     KIND_TAG_ENUM_SPEC,
     GENERIC_PARAM_KIND_ENUM_SPEC,
     CONST_ARG_STATUS_ENUM_SPEC,
+    PARAM_MODE_ENUM_SPEC,
+    EFFECTIVE_PARAMS_STATUS_ENUM_SPEC,
+    EFFECT_KEY_KIND_ENUM_SPEC,
+    EFFECT_MUTABILITY_ENUM_SPEC,
+    EFFECT_STATUS_ENUM_SPEC,
+    PREDICATE_KIND_ENUM_SPEC,
+    TRAIT_SELECTION_STATUS_ENUM_SPEC,
+    IMPL_MEMBER_ORIGIN_ENUM_SPEC,
     BIND_MODE_ENUM_SPEC,
     DIAG_SITE_ENUM_SPEC,
     CODE_CATEGORY_ENUM_SPEC,
@@ -940,6 +1148,20 @@ const CT_MODULE_VIEW: ContractTy = ContractTy::Item(MODULE_VIEW_SPEC);
 const CT_KIND_VIEW: ContractTy = ContractTy::Item(KIND_VIEW_SPEC);
 const CT_CONST_ARG: ContractTy = ContractTy::Item(CONST_ARG_SPEC);
 const CT_ATTR_VAL: ContractTy = ContractTy::Item(ATTR_VAL_SPEC);
+const CT_FUNC_ITEM: ContractTy = ContractTy::Item(FUNC_ITEM_SPEC);
+const CT_PREDICATE_REF: ContractTy = ContractTy::Item(PREDICATE_REF_SPEC);
+const CT_EFFECT_DECL: ContractTy = ContractTy::Item(EFFECT_DECL_SPEC);
+const CT_EFFECT_REQ: ContractTy = ContractTy::Item(EFFECT_REQ_SPEC);
+const CT_TRAIT_SELECTION: ContractTy = ContractTy::Item(TRAIT_SELECTION_SPEC);
+const CT_BODY: ContractTy = ContractTy::Item(BODY_SPEC);
+const CT_PARAM_MODE: ContractTy = ContractTy::Item(PARAM_MODE_SPEC);
+const CT_EFFECTIVE_PARAMS_STATUS: ContractTy = ContractTy::Item(EFFECTIVE_PARAMS_STATUS_SPEC);
+const CT_EFFECT_KEY_KIND: ContractTy = ContractTy::Item(EFFECT_KEY_KIND_SPEC);
+const CT_EFFECT_MUTABILITY: ContractTy = ContractTy::Item(EFFECT_MUTABILITY_SPEC);
+const CT_EFFECT_STATUS: ContractTy = ContractTy::Item(EFFECT_STATUS_SPEC);
+const CT_PREDICATE_KIND: ContractTy = ContractTy::Item(PREDICATE_KIND_SPEC);
+const CT_TRAIT_SELECTION_STATUS: ContractTy = ContractTy::Item(TRAIT_SELECTION_STATUS_SPEC);
+const CT_IMPL_MEMBER_ORIGIN: ContractTy = ContractTy::Item(IMPL_MEMBER_ORIGIN_SPEC);
 const CT_IDENT: ContractTy = ContractTy::Item(IDENT_SPEC);
 const CT_ASSET: ContractTy = ContractTy::Item(ASSET_SPEC);
 const CT_TYPE_KIND: ContractTy = ContractTy::Item(TYPE_KIND_SPEC);
@@ -1171,6 +1393,423 @@ const CORE_INTRINSIC_SPECS: &[CoreIntrinsicSpec] = &[
         "__reflect_attr_val_str_byte_at",
         &[CT_ATTR_VAL, CT_USIZE],
         CT_U8,
+    ),
+    CoreIntrinsicSpec {
+        item: core_spec(&["reflect"], "__reflect_function_of"),
+        generics: GEN_TYPE,
+        params: &[ContractTy::TypeParam(0)],
+        ret: CT_FUNC_ITEM,
+        admit_profile: EvalProfile::Reflect,
+    },
+    reflect_intrinsic("__reflect_decl_as_func", &[CT_DECL], CT_FUNC_ITEM),
+    reflect_intrinsic("__reflect_func_decl", &[CT_FUNC_ITEM], CT_DECL),
+    reflect_intrinsic("__reflect_func_eq", &[CT_FUNC_ITEM, CT_FUNC_ITEM], CT_BOOL),
+    reflect_intrinsic("__reflect_func_is_instantiated", &[CT_FUNC_ITEM], CT_BOOL),
+    reflect_intrinsic("__reflect_func_site", &[CT_FUNC_ITEM], CT_SOURCE_SITE),
+    reflect_intrinsic("__reflect_func_has_body", &[CT_FUNC_ITEM], CT_BOOL),
+    CoreIntrinsicSpec {
+        item: core_spec(&["reflect"], "__reflect_body_of"),
+        generics: &[],
+        params: &[CT_FUNC_ITEM],
+        ret: CT_BODY,
+        admit_profile: EvalProfile::Bodies,
+    },
+    reflect_intrinsic(
+        "__reflect_func_generic_param_count",
+        &[CT_FUNC_ITEM],
+        CT_USIZE,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_generic_param_kind",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_GENERIC_PARAM_KIND,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_generic_param_name",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_IDENT,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_generic_param_ty",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_TYPE,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_generic_param_const_ty",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_TYPE,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_generic_arg_count",
+        &[CT_FUNC_ITEM],
+        CT_USIZE,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_generic_arg_kind",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_GENERIC_PARAM_KIND,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_generic_type_arg",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_TYPE,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_generic_const_arg",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_CONST_ARG,
+    ),
+    reflect_intrinsic("__reflect_func_return_ty", &[CT_FUNC_ITEM], CT_TYPE),
+    reflect_intrinsic("__reflect_func_has_receiver", &[CT_FUNC_ITEM], CT_BOOL),
+    reflect_intrinsic("__reflect_func_receiver_ty", &[CT_FUNC_ITEM], CT_TYPE),
+    reflect_intrinsic("__reflect_func_param_count", &[CT_FUNC_ITEM], CT_USIZE),
+    reflect_intrinsic(
+        "__reflect_func_param_is_receiver",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_BOOL,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_param_has_name",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_BOOL,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_param_name",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_IDENT,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_param_has_label",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_BOOL,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_param_label",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_IDENT,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_param_is_label_suppressed",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_BOOL,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_param_is_spread",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_BOOL,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_param_mode",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_PARAM_MODE,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_param_ty",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_TYPE,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_param_site",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_SOURCE_SITE,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_effective_params_status",
+        &[CT_FUNC_ITEM],
+        CT_EFFECTIVE_PARAMS_STATUS,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_effective_param_count",
+        &[CT_FUNC_ITEM],
+        CT_USIZE,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_effective_param_declared_index",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_USIZE,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_effective_param_mode",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_PARAM_MODE,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_effective_param_ty",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_TYPE,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_effective_param_has_label",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_BOOL,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_effective_param_label",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_IDENT,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_declared_effect_count",
+        &[CT_FUNC_ITEM],
+        CT_USIZE,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_declared_effect",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_EFFECT_DECL,
+    ),
+    reflect_intrinsic(
+        "__reflect_effect_decl_has_explicit_name",
+        &[CT_EFFECT_DECL],
+        CT_BOOL,
+    ),
+    reflect_intrinsic("__reflect_effect_decl_name", &[CT_EFFECT_DECL], CT_IDENT),
+    reflect_intrinsic(
+        "__reflect_effect_decl_key_kind",
+        &[CT_EFFECT_DECL],
+        CT_EFFECT_KEY_KIND,
+    ),
+    reflect_intrinsic("__reflect_effect_decl_key_ty", &[CT_EFFECT_DECL], CT_TYPE),
+    reflect_intrinsic(
+        "__reflect_effect_decl_key_trait",
+        &[CT_EFFECT_DECL],
+        CT_DECL,
+    ),
+    reflect_intrinsic(
+        "__reflect_effect_decl_row_name",
+        &[CT_EFFECT_DECL],
+        CT_IDENT,
+    ),
+    reflect_intrinsic(
+        "__reflect_effect_decl_mutability",
+        &[CT_EFFECT_DECL],
+        CT_EFFECT_MUTABILITY,
+    ),
+    reflect_intrinsic(
+        "__reflect_effect_decl_site",
+        &[CT_EFFECT_DECL],
+        CT_SOURCE_SITE,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_resolved_effects_status",
+        &[CT_FUNC_ITEM],
+        CT_EFFECT_STATUS,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_resolved_effect_count",
+        &[CT_FUNC_ITEM],
+        CT_USIZE,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_resolved_effect",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_EFFECT_REQ,
+    ),
+    reflect_intrinsic(
+        "__reflect_effect_req_status",
+        &[CT_EFFECT_REQ],
+        CT_EFFECT_STATUS,
+    ),
+    reflect_intrinsic("__reflect_effect_req_name", &[CT_EFFECT_REQ], CT_IDENT),
+    reflect_intrinsic(
+        "__reflect_effect_req_key_kind",
+        &[CT_EFFECT_REQ],
+        CT_EFFECT_KEY_KIND,
+    ),
+    reflect_intrinsic("__reflect_effect_req_key_ty", &[CT_EFFECT_REQ], CT_TYPE),
+    reflect_intrinsic("__reflect_effect_req_key_trait", &[CT_EFFECT_REQ], CT_DECL),
+    reflect_intrinsic("__reflect_effect_req_row_name", &[CT_EFFECT_REQ], CT_IDENT),
+    reflect_intrinsic(
+        "__reflect_effect_req_mutability",
+        &[CT_EFFECT_REQ],
+        CT_EFFECT_MUTABILITY,
+    ),
+    reflect_intrinsic(
+        "__reflect_effect_req_is_from_row",
+        &[CT_EFFECT_REQ],
+        CT_BOOL,
+    ),
+    reflect_intrinsic(
+        "__reflect_effect_req_declared_index",
+        &[CT_EFFECT_REQ],
+        CT_USIZE,
+    ),
+    reflect_intrinsic(
+        "__reflect_effect_req_site",
+        &[CT_EFFECT_REQ],
+        CT_SOURCE_SITE,
+    ),
+    reflect_intrinsic("__reflect_func_constraint_count", &[CT_FUNC_ITEM], CT_USIZE),
+    reflect_intrinsic(
+        "__reflect_func_constraint",
+        &[CT_FUNC_ITEM, CT_USIZE],
+        CT_PREDICATE_REF,
+    ),
+    reflect_intrinsic("__reflect_decl_constraint_count", &[CT_DECL], CT_USIZE),
+    reflect_intrinsic(
+        "__reflect_decl_constraint",
+        &[CT_DECL, CT_USIZE],
+        CT_PREDICATE_REF,
+    ),
+    reflect_intrinsic(
+        "__reflect_predicate_kind",
+        &[CT_PREDICATE_REF],
+        CT_PREDICATE_KIND,
+    ),
+    reflect_intrinsic("__reflect_predicate_subject", &[CT_PREDICATE_REF], CT_TYPE),
+    reflect_intrinsic("__reflect_predicate_trait", &[CT_PREDICATE_REF], CT_DECL),
+    reflect_intrinsic(
+        "__reflect_predicate_trait_arg_count",
+        &[CT_PREDICATE_REF],
+        CT_USIZE,
+    ),
+    reflect_intrinsic(
+        "__reflect_predicate_trait_arg_kind",
+        &[CT_PREDICATE_REF, CT_USIZE],
+        CT_GENERIC_PARAM_KIND,
+    ),
+    reflect_intrinsic(
+        "__reflect_predicate_trait_type_arg",
+        &[CT_PREDICATE_REF, CT_USIZE],
+        CT_TYPE,
+    ),
+    reflect_intrinsic(
+        "__reflect_predicate_trait_const_arg",
+        &[CT_PREDICATE_REF, CT_USIZE],
+        CT_CONST_ARG,
+    ),
+    reflect_intrinsic(
+        "__reflect_predicate_mutability",
+        &[CT_PREDICATE_REF],
+        CT_EFFECT_MUTABILITY,
+    ),
+    reflect_intrinsic(
+        "__reflect_predicate_bound_kind",
+        &[CT_PREDICATE_REF],
+        CT_KIND_VIEW,
+    ),
+    reflect_intrinsic(
+        "__reflect_predicate_site",
+        &[CT_PREDICATE_REF],
+        CT_SOURCE_SITE,
+    ),
+    reflect_intrinsic("__reflect_trait_self_param", &[CT_DECL], CT_TYPE),
+    reflect_intrinsic("__reflect_trait_super_count", &[CT_DECL], CT_USIZE),
+    reflect_intrinsic(
+        "__reflect_trait_super",
+        &[CT_DECL, CT_USIZE],
+        CT_PREDICATE_REF,
+    ),
+    reflect_intrinsic("__reflect_trait_method_count", &[CT_DECL], CT_USIZE),
+    reflect_intrinsic("__reflect_trait_method", &[CT_DECL, CT_USIZE], CT_FUNC_ITEM),
+    reflect_intrinsic(
+        "__reflect_trait_method_has_default",
+        &[CT_DECL, CT_USIZE],
+        CT_BOOL,
+    ),
+    reflect_intrinsic("__reflect_trait_assoc_type_count", &[CT_DECL], CT_USIZE),
+    reflect_intrinsic(
+        "__reflect_trait_assoc_type_name",
+        &[CT_DECL, CT_USIZE],
+        CT_IDENT,
+    ),
+    reflect_intrinsic(
+        "__reflect_trait_assoc_type_kind",
+        &[CT_DECL, CT_USIZE],
+        CT_KIND_VIEW,
+    ),
+    reflect_intrinsic(
+        "__reflect_trait_assoc_type_has_default",
+        &[CT_DECL, CT_USIZE],
+        CT_BOOL,
+    ),
+    reflect_intrinsic(
+        "__reflect_trait_assoc_type_default",
+        &[CT_DECL, CT_USIZE],
+        CT_TYPE,
+    ),
+    reflect_intrinsic(
+        "__reflect_trait_assoc_type_site",
+        &[CT_DECL, CT_USIZE],
+        CT_SOURCE_SITE,
+    ),
+    reflect_intrinsic("__reflect_trait_assoc_const_count", &[CT_DECL], CT_USIZE),
+    reflect_intrinsic(
+        "__reflect_trait_assoc_const_name",
+        &[CT_DECL, CT_USIZE],
+        CT_IDENT,
+    ),
+    reflect_intrinsic(
+        "__reflect_trait_assoc_const_ty",
+        &[CT_DECL, CT_USIZE],
+        CT_TYPE,
+    ),
+    reflect_intrinsic(
+        "__reflect_trait_assoc_const_has_default",
+        &[CT_DECL, CT_USIZE],
+        CT_BOOL,
+    ),
+    reflect_intrinsic(
+        "__reflect_trait_assoc_const_site",
+        &[CT_DECL, CT_USIZE],
+        CT_SOURCE_SITE,
+    ),
+    reflect_intrinsic("__reflect_trait_row_count", &[CT_DECL], CT_USIZE),
+    reflect_intrinsic("__reflect_trait_row_name", &[CT_DECL, CT_USIZE], CT_IDENT),
+    reflect_intrinsic(
+        "__reflect_func_has_trait_selection",
+        &[CT_FUNC_ITEM],
+        CT_BOOL,
+    ),
+    reflect_intrinsic(
+        "__reflect_func_trait_selection",
+        &[CT_FUNC_ITEM],
+        CT_TRAIT_SELECTION,
+    ),
+    reflect_intrinsic(
+        "__reflect_predicate_selection",
+        &[CT_PREDICATE_REF],
+        CT_TRAIT_SELECTION,
+    ),
+    reflect_intrinsic(
+        "__reflect_trait_selection_status",
+        &[CT_TRAIT_SELECTION],
+        CT_TRAIT_SELECTION_STATUS,
+    ),
+    reflect_intrinsic(
+        "__reflect_trait_selection_trait",
+        &[CT_TRAIT_SELECTION],
+        CT_DECL,
+    ),
+    reflect_intrinsic(
+        "__reflect_trait_selection_self_ty",
+        &[CT_TRAIT_SELECTION],
+        CT_TYPE,
+    ),
+    reflect_intrinsic(
+        "__reflect_trait_selection_method_origin",
+        &[CT_TRAIT_SELECTION, CT_USIZE],
+        CT_IMPL_MEMBER_ORIGIN,
+    ),
+    reflect_intrinsic(
+        "__reflect_trait_selection_method",
+        &[CT_TRAIT_SELECTION, CT_USIZE],
+        CT_FUNC_ITEM,
+    ),
+    reflect_intrinsic(
+        "__reflect_trait_selection_assoc_type_origin",
+        &[CT_TRAIT_SELECTION, CT_USIZE],
+        CT_IMPL_MEMBER_ORIGIN,
+    ),
+    reflect_intrinsic(
+        "__reflect_trait_selection_assoc_type",
+        &[CT_TRAIT_SELECTION, CT_USIZE],
+        CT_TYPE,
+    ),
+    reflect_intrinsic(
+        "__reflect_trait_selection_assoc_const_origin",
+        &[CT_TRAIT_SELECTION, CT_USIZE],
+        CT_IMPL_MEMBER_ORIGIN,
     ),
     meta_intrinsic(
         "__meta_ident",

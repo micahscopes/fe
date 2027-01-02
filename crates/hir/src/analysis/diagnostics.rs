@@ -3183,6 +3183,16 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                     super::ty::const_check::EvalProfile::ReflectAndAssets => {
                         "uses (Reflect, Assets)"
                     }
+                    super::ty::const_check::EvalProfile::Bodies => "uses (Bodies)",
+                    super::ty::const_check::EvalProfile::ReflectAndBodies => {
+                        "uses (Reflect, Bodies)"
+                    }
+                    super::ty::const_check::EvalProfile::AssetsAndBodies => {
+                        "uses (Assets, Bodies)"
+                    }
+                    super::ty::const_check::EvalProfile::ReflectAssetsBodies => {
+                        "uses (Reflect, Assets, Bodies)"
+                    }
                     _ => "uses (Reflect)",
                 };
                 primary_diag(
@@ -6656,6 +6666,16 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                                     super::ty::const_check::EvalProfile::Assets => "uses (Assets)",
                                     super::ty::const_check::EvalProfile::ReflectAndAssets => {
                                         "uses (Reflect, Assets)"
+                                    }
+                                    super::ty::const_check::EvalProfile::Bodies => "uses (Bodies)",
+                                    super::ty::const_check::EvalProfile::ReflectAndBodies => {
+                                        "uses (Reflect, Bodies)"
+                                    }
+                                    super::ty::const_check::EvalProfile::AssetsAndBodies => {
+                                        "uses (Assets, Bodies)"
+                                    }
+                                    super::ty::const_check::EvalProfile::ReflectAssetsBodies => {
+                                        "uses (Reflect, Assets, Bodies)"
                                     }
                                     _ => "uses (Reflect)",
                                 }

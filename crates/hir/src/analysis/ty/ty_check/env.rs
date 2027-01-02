@@ -1882,6 +1882,16 @@ impl<'db> TyCheckEnv<'db> {
             .values_mut()
             .flatten()
             .for_each(|plan| *plan = plan.clone().fold_with(self.db, &mut prober));
+        let mut function_item_callables = BTreeMap::new();
+        for (expr, callable) in &self.callables {
+            if let Some(callable) = callable
+                && self.value_path_refs[expr] == Some(ValuePathRef::FunctionItem)
+                && !self.semantic_expr_lowering.contains_key(&expr)
+            {
+                function_item_callables
+                    .insert(expr, callable.clone().fold_with(self.db, &mut prober));
+            }
+        }
         // Each trait goal a call or constant uses is now final: prove it once,
         // here, for every later stage.
         let solve_cx = TraitSolveCx::new(self.db, prober.scope).with_assumptions(assumptions);
@@ -1890,6 +1900,10 @@ impl<'db> TyCheckEnv<'db> {
             .values_mut()
             .flat_map(SemanticExprLowering::callables_mut)
         {
+            callable.record_evidence(self.db, solve_cx, &mut prober.pending);
+            callable.record_bound_evidence(self.db, solve_cx);
+        }
+        for callable in function_item_callables.values_mut() {
             callable.record_evidence(self.db, solve_cx, &mut prober.pending);
             callable.record_bound_evidence(self.db, solve_cx);
         }
@@ -1971,6 +1985,7 @@ impl<'db> TyCheckEnv<'db> {
             value_path_refs: self.value_path_refs,
             type_construct_lowerings: self.type_construct_lowerings,
             semantic_expr_lowering: self.semantic_expr_lowering,
+            function_item_callables,
             record_init_lowering: self.record_init_lowering,
             closure_infos: self.closure_infos,
             resolved_field_index: self.resolved_field_index,

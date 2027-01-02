@@ -1092,6 +1092,12 @@ impl<'db> TyId<'db> {
                     | "KindView"
                     | "ConstArg"
                     | "AttrVal"
+                    | "FuncItem"
+                    | "PredicateRef"
+                    | "EffectDecl"
+                    | "EffectReq"
+                    | "TraitSelection"
+                    | "Body"
             ) | ("asset", "Asset")
                 | (
                     "meta",

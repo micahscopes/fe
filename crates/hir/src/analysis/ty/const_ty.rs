@@ -550,42 +550,65 @@ pub fn demand_concrete_array_length<'db>(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum TyGroundMode {
+    Strict,
+    NominalAdt,
+    DeclFormal,
+}
+
 pub(crate) fn ty_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
-    ty_is_ground(db, ty, false)
+    ty_is_ground(db, ty, TyGroundMode::Strict)
 }
 
 /// A constructor's nominal formals can stand for themselves in a reflected
 /// type. Constants still need fully resolved values and captures.
 pub(crate) fn reflection_ground<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
-    ty_is_ground(db, ty, true)
+    ty_is_ground(db, ty, TyGroundMode::NominalAdt)
+}
+
+/// Declaration formal parameters (struct, enum, type alias, function, or trait)
+/// returned explicitly by reflection APIs may stand for themselves when
+/// subsequently inspected, without relaxing ambient open type parameters.
+pub(crate) fn reflection_decl_formal_ground<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> bool {
+    ty_is_ground(db, ty, TyGroundMode::DeclFormal)
 }
 
 // Deferred const captures can share entire constructed type subgraphs.
 #[salsa::tracked(returns(copy))]
-fn ty_is_ground<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, allow_nominal: bool) -> bool {
+fn ty_is_ground<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, mode: TyGroundMode) -> bool {
     use crate::hir_def::{ItemKind, scope_graph::ScopeId};
+    let param_allowed = |owner: ScopeId<'db>| match mode {
+        TyGroundMode::Strict => false,
+        TyGroundMode::NominalAdt => matches!(
+            owner,
+            ScopeId::Item(ItemKind::Struct(_) | ItemKind::Enum(_))
+        ),
+        TyGroundMode::DeclFormal => matches!(
+            owner,
+            ScopeId::Item(
+                ItemKind::Struct(_)
+                    | ItemKind::Enum(_)
+                    | ItemKind::TypeAlias(_)
+                    | ItemKind::Func(_)
+                    | ItemKind::Trait(_)
+            )
+        ),
+    };
     match ty.data(db) {
-        TyData::TyParam(param) => {
-            allow_nominal
-                && matches!(
-                    param.owner,
-                    ScopeId::Item(ItemKind::Struct(_) | ItemKind::Enum(_))
-                )
-        }
+        TyData::TyParam(param) => param_allowed(param.owner),
         TyData::TyVar(_)
         | TyData::AssocTy(_)
         | TyData::TypeEval(_)
         | TyData::QualifiedTy(_)
         | TyData::Invalid(_) => false,
-        TyData::TyApp(abs, arg) => {
-            ty_is_ground(db, *abs, allow_nominal) && ty_is_ground(db, *arg, allow_nominal)
-        }
+        TyData::TyApp(abs, arg) => ty_is_ground(db, *abs, mode) && ty_is_ground(db, *arg, mode),
         TyData::ConstTy(const_ty) => match const_ty.data(db) {
-            ConstTyData::TyParam(param, param_ty) if allow_nominal => {
-                matches!(
-                    param.owner,
-                    ScopeId::Item(ItemKind::Struct(_) | ItemKind::Enum(_))
-                ) && ty_is_ground(db, *param_ty, true)
+            ConstTyData::TyParam(param, param_ty) => {
+                param_allowed(param.owner) && ty_is_ground(db, *param_ty, mode)
             }
             _ => const_ty_is_fully_ground(db, *const_ty),
         },

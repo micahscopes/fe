@@ -970,6 +970,13 @@ pub enum SourceSiteTarget<'db> {
     Use(crate::hir_def::Use<'db>),
     Attr(AttrHandle<'db>),
     AttrArg(AttrHandle<'db>, usize),
+    FuncParam(crate::hir_def::Func<'db>, usize),
+    FuncEffect(crate::hir_def::Func<'db>, usize),
+    GenericParamBound(crate::hir_def::GenericParamOwner<'db>, usize),
+    WherePredicate(crate::hir_def::WhereClauseOwner<'db>, usize),
+    TraitAssocType(crate::hir_def::Trait<'db>, usize),
+    TraitAssocConst(crate::hir_def::Trait<'db>, usize),
+    TraitSuper(crate::hir_def::Trait<'db>, usize),
 }
 
 /// Opaque diagnostic anchor for a quotation, template hole, declaration,
@@ -1062,6 +1069,193 @@ pub struct AttrValHandle<'db> {
     pub arg_index: Option<usize>,
 }
 
+/// Inner payload of a reflected function item or instantiated callable.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct FuncItemInner<'db> {
+    pub func: crate::hir_def::Func<'db>,
+    /// Full `ParamBasis::Full` substitution args (matching `collect_generic_params`).
+    pub args: Box<[TyId<'db>]>,
+    /// Number of source-visible generic arguments (matching `collect_source_generic_params`).
+    pub source_arg_count: usize,
+    /// Whether opened from an instantiated value path (`function_of`) vs a declaration (`decl_as_func`).
+    pub is_instantiated: bool,
+    pub mode: Option<crate::analysis::ty::ty_def::BorrowKind>,
+    /// Already-checked trait obligation attached to a trait/method value path, if any.
+    pub trait_inst: Option<crate::analysis::ty::trait_def::TraitInstId<'db>>,
+    /// Already-checked evidence for `trait_inst`, recorded by the type checker.
+    pub trait_evidence: Option<crate::analysis::ty::evidence::EvidenceId<'db>>,
+    /// Already-checked bound evidence for the callee's declared constraints.
+    pub bound_evidence: Option<crate::analysis::ty::evidence::EvidenceList<'db>>,
+}
+
+/// Shared O(1)-cloneable handle for `core::reflect::FuncItem`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct FuncItemHandle<'db>(pub Arc<FuncItemInner<'db>>);
+
+impl<'db> std::ops::Deref for FuncItemHandle<'db> {
+    type Target = FuncItemInner<'db>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Mutability marker shared by reflected effect and predicate handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum EffectMutabilityData {
+    Read,
+    Mut,
+    MaybeMut,
+}
+
+/// Resolution status shared by reflected effect handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum EffectStatusData {
+    Resolved,
+    Abstract,
+    Blocked,
+    Pending,
+    Missing,
+}
+
+/// Resolved key payload for a reflected declared or resolved effect entry.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum EffectKeyData<'db> {
+    Type(TyId<'db>),
+    Trait(crate::analysis::ty::trait_def::TraitInstId<'db>),
+    Row {
+        trait_def: crate::hir_def::Trait<'db>,
+        inst: crate::analysis::ty::trait_def::TraitInstId<'db>,
+        row_name: Option<crate::hir_def::IdentId<'db>>,
+    },
+    Unresolved,
+}
+
+/// Inner payload of a declared `uses (...)` entry (`core::reflect::EffectDecl`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct EffectDeclInner<'db> {
+    pub func: crate::hir_def::Func<'db>,
+    pub index: usize,
+    pub has_explicit_name: bool,
+    pub binding_name: String,
+    pub key: EffectKeyData<'db>,
+    pub mutability: EffectMutabilityData,
+    pub site: SourceSiteHandle<'db>,
+    pub captured_args: Box<[TyId<'db>]>,
+    pub from_instantiated_func: bool,
+}
+
+/// Shared O(1)-cloneable handle for `core::reflect::EffectDecl`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct EffectDeclHandle<'db>(pub Arc<EffectDeclInner<'db>>);
+
+impl<'db> std::ops::Deref for EffectDeclHandle<'db> {
+    type Target = EffectDeclInner<'db>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Inner payload of a resolved effect requirement (`core::reflect::EffectReq`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct EffectReqInner<'db> {
+    pub func: crate::hir_def::Func<'db>,
+    pub status: EffectStatusData,
+    pub binding_name: String,
+    pub key: EffectKeyData<'db>,
+    pub mutability: EffectMutabilityData,
+    pub is_from_row: bool,
+    pub declared_index: usize,
+    pub site: SourceSiteHandle<'db>,
+    pub captured_args: Box<[TyId<'db>]>,
+    pub from_instantiated_func: bool,
+}
+
+/// Shared O(1)-cloneable handle for `core::reflect::EffectReq`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct EffectReqHandle<'db>(pub Arc<EffectReqInner<'db>>);
+
+impl<'db> std::ops::Deref for EffectReqHandle<'db> {
+    type Target = EffectReqInner<'db>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Structured payload of a reflected constraint or supertrait predicate.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum PredicateRefKind<'db> {
+    TraitBound {
+        inst: crate::analysis::ty::trait_def::TraitInstId<'db>,
+        mutability: EffectMutabilityData,
+    },
+    KindBound {
+        subject: TyId<'db>,
+        kind: crate::analysis::ty::ty_def::Kind<'db>,
+    },
+    Opaque {
+        subject: Option<TyId<'db>>,
+    },
+}
+
+/// Inner payload of `core::reflect::PredicateRef`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct PredicateRefInner<'db> {
+    pub kind: PredicateRefKind<'db>,
+    pub site: SourceSiteHandle<'db>,
+    pub owner: crate::hir_def::ItemKind<'db>,
+    pub from_instantiated_func: bool,
+    pub captured_args: Box<[TyId<'db>]>,
+    pub checked_evidence: Option<crate::analysis::ty::evidence::EvidenceId<'db>>,
+}
+
+/// Shared O(1)-cloneable handle for `core::reflect::PredicateRef`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct PredicateRefHandle<'db>(pub Arc<PredicateRefInner<'db>>);
+
+impl<'db> std::ops::Deref for PredicateRefHandle<'db> {
+    type Target = PredicateRefInner<'db>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Outcome tag for a checked trait selection (`core::reflect::TraitSelectionStatus`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum TraitSelectionStatusData {
+    Selected,
+    Assumed,
+    Unavailable,
+    Pending,
+    Denied,
+}
+
+/// Inner payload of `core::reflect::TraitSelection`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct TraitSelectionInner<'db> {
+    pub trait_def: crate::hir_def::Trait<'db>,
+    pub self_ty: TyId<'db>,
+    pub status: TraitSelectionStatusData,
+    pub resolved: Option<crate::analysis::ty::trait_def::ResolvedImplInstance<'db>>,
+    pub inst: Option<crate::analysis::ty::trait_def::TraitInstId<'db>>,
+    pub from_decl_formal: bool,
+}
+
+/// Shared O(1)-cloneable handle for `core::reflect::TraitSelection`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct TraitSelectionHandle<'db>(pub Arc<TraitSelectionInner<'db>>);
+
+impl<'db> std::ops::Deref for TraitSelectionHandle<'db> {
+    type Target = TraitSelectionInner<'db>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// Metadata for one ordered splice hole in an authored `Code<K>` template view.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct TemplateHoleMeta<'db> {
@@ -1143,6 +1337,11 @@ pub enum MetaValue<'db> {
     KindView(KindViewHandle<'db>),
     ConstArg(ConstArgHandle<'db>),
     AttrVal(AttrValHandle<'db>),
+    FuncItem(FuncItemHandle<'db>),
+    PredicateRef(PredicateRefHandle<'db>),
+    EffectDecl(EffectDeclHandle<'db>),
+    EffectReq(EffectReqHandle<'db>),
+    TraitSelection(TraitSelectionHandle<'db>),
     Ident(IdentHandle),
     Code(ItemCode<'db>),
     SourceSite(SourceSiteHandle<'db>),
@@ -1166,6 +1365,11 @@ impl<'db> MetaValue<'db> {
             | Self::KindView(_)
             | Self::ConstArg(_)
             | Self::AttrVal(_)
+            | Self::FuncItem(_)
+            | Self::PredicateRef(_)
+            | Self::EffectDecl(_)
+            | Self::EffectReq(_)
+            | Self::TraitSelection(_)
             | Self::Ident(_)
             | Self::SourceSite(_) => false,
         }
@@ -1234,6 +1438,21 @@ impl<'db> MetaValue<'db> {
                     && a.attr.index == b.attr.index
                     && attr_owner_eq(db, &a.attr.owner, &b.attr.owner)
             }
+            (Self::FuncItem(a), Self::FuncItem(b)) => {
+                a.func == b.func
+                    && a.is_instantiated == b.is_instantiated
+                    && a.mode == b.mode
+                    && a.source_arg_count == b.source_arg_count
+                    && a.args.len() == b.args.len()
+                    && a.args
+                        .iter()
+                        .zip(b.args.iter())
+                        .all(|(&ta, &tb)| const_identity_ty(db, ta) == const_identity_ty(db, tb))
+            }
+            (Self::PredicateRef(a), Self::PredicateRef(b)) => a == b,
+            (Self::EffectDecl(a), Self::EffectDecl(b)) => a == b,
+            (Self::EffectReq(a), Self::EffectReq(b)) => a == b,
+            (Self::TraitSelection(a), Self::TraitSelection(b)) => a == b,
             (Self::Code(a), Self::Code(b)) => a == b,
             (Self::SourceSite(a), Self::SourceSite(b)) => a == b,
             (Self::TemplateView(a), Self::TemplateView(b)) => a == b,
@@ -2502,9 +2721,16 @@ fn freeze_hole_value<'db>(
             | MetaValue::ModuleView(_)
             | MetaValue::KindView(_)
             | MetaValue::ConstArg(_)
-            | MetaValue::AttrVal(_) => Err("cannot splice reflection handle directly into `quote`"
-                .to_string()
-                .into()),
+            | MetaValue::AttrVal(_)
+            | MetaValue::FuncItem(_)
+            | MetaValue::PredicateRef(_)
+            | MetaValue::EffectDecl(_)
+            | MetaValue::EffectReq(_)
+            | MetaValue::TraitSelection(_) => {
+                Err("cannot splice reflection handle directly into `quote`"
+                    .to_string()
+                    .into())
+            }
             MetaValue::SourceSite(_)
             | MetaValue::TemplateView(_)
             | MetaValue::TemplateHole(_)

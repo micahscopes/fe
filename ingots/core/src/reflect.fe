@@ -90,6 +90,276 @@ pub struct AttrVal {
 
 impl Copy for AttrVal {}
 
+/// Sealed compile-time capability trait required to inspect checked function
+/// bodies (`body_of`). Excluded from automatic `const`, derive, predicate, and
+/// editor evaluation profiles.
+pub trait Bodies: CtfeCapabilitySeal {}
+
+/// A canonical reflected function item or instantiated callable (`function_of`
+/// or `decl_as_func`). Compile-time-only.
+pub struct FuncItem {
+    unsafe seal: Private,
+}
+
+impl Copy for FuncItem {}
+
+/// A structured reflected constraint or trait predicate reference.
+/// Compile-time-only.
+pub struct PredicateRef {
+    unsafe seal: Private,
+}
+
+impl Copy for PredicateRef {}
+
+/// A declared `uses (...)` entry on a function signature. Compile-time-only.
+pub struct EffectDecl {
+    unsafe seal: Private,
+}
+
+impl Copy for EffectDecl {}
+
+/// A resolved effect requirement on a function item, keeping missing, blocked,
+/// pending, and abstract rows distinct from empty. Compile-time-only.
+pub struct EffectReq {
+    unsafe seal: Private,
+}
+
+impl Copy for EffectReq {}
+
+/// A checked trait selection result for a trait and subject type.
+/// Compile-time-only.
+pub struct TraitSelection {
+    unsafe seal: Private,
+}
+
+impl Copy for TraitSelection {}
+
+/// A scoped handle to a checked function body graph, opened only under the
+/// `Bodies` capability. Compile-time-only.
+pub struct Body {
+    unsafe seal: Private,
+}
+
+impl Copy for Body {}
+
+/// Passing mode of a declared or effective function parameter.
+pub enum ParamMode {
+    View,
+    Mut,
+    Own,
+    MaybeMut,
+}
+
+impl Copy for ParamMode {}
+
+impl ParamMode {
+    pub const fn tag(self) -> usize {
+        match self {
+            ParamMode::View => 0,
+            ParamMode::Mut => 1,
+            ParamMode::Own => 2,
+            ParamMode::MaybeMut => 3,
+        }
+    }
+}
+
+impl Eq for ParamMode {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Resolution status of a function's effective parameter list after spread
+/// expansion.
+pub enum EffectiveParamsStatus {
+    Exact,
+    AbstractSpread,
+    Unavailable,
+}
+
+impl Copy for EffectiveParamsStatus {}
+
+impl EffectiveParamsStatus {
+    pub const fn tag(self) -> usize {
+        match self {
+            EffectiveParamsStatus::Exact => 0,
+            EffectiveParamsStatus::AbstractSpread => 1,
+            EffectiveParamsStatus::Unavailable => 2,
+        }
+    }
+}
+
+impl Eq for EffectiveParamsStatus {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Kind of key written in a `uses` entry or resolved effect requirement.
+pub enum EffectKeyKind {
+    Type,
+    Trait,
+    Row,
+    Unresolved,
+}
+
+impl Copy for EffectKeyKind {}
+
+impl EffectKeyKind {
+    pub const fn tag(self) -> usize {
+        match self {
+            EffectKeyKind::Type => 0,
+            EffectKeyKind::Trait => 1,
+            EffectKeyKind::Row => 2,
+            EffectKeyKind::Unresolved => 3,
+        }
+    }
+}
+
+impl Eq for EffectKeyKind {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Mutability marker of a declared or resolved effect binding.
+pub enum EffectMutability {
+    Read,
+    Mut,
+    MaybeMut,
+}
+
+impl Copy for EffectMutability {}
+
+impl EffectMutability {
+    pub const fn tag(self) -> usize {
+        match self {
+            EffectMutability::Read => 0,
+            EffectMutability::Mut => 1,
+            EffectMutability::MaybeMut => 2,
+        }
+    }
+}
+
+impl Eq for EffectMutability {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Resolution status of an effect requirement or a function's resolved effect
+/// set. Non-resolved states never collapse to empty.
+pub enum EffectStatus {
+    Resolved,
+    Abstract,
+    Blocked,
+    Pending,
+    Missing,
+}
+
+impl Copy for EffectStatus {}
+
+impl EffectStatus {
+    pub const fn tag(self) -> usize {
+        match self {
+            EffectStatus::Resolved => 0,
+            EffectStatus::Abstract => 1,
+            EffectStatus::Blocked => 2,
+            EffectStatus::Pending => 3,
+            EffectStatus::Missing => 4,
+        }
+    }
+}
+
+impl Eq for EffectStatus {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Structural category of a reflected constraint predicate.
+pub enum PredicateKind {
+    TraitBound,
+    KindBound,
+    Opaque,
+}
+
+impl Copy for PredicateKind {}
+
+impl PredicateKind {
+    pub const fn tag(self) -> usize {
+        match self {
+            PredicateKind::TraitBound => 0,
+            PredicateKind::KindBound => 1,
+            PredicateKind::Opaque => 2,
+        }
+    }
+}
+
+impl Eq for PredicateKind {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Outcome of inspecting already-checked trait selection evidence. Missing
+/// checked evidence reports `Unavailable` rather than running a fresh solver
+/// query or claiming negative evidence.
+pub enum TraitSelectionStatus {
+    Selected,
+    Assumed,
+    Unavailable,
+    Pending,
+    Denied,
+}
+
+impl Copy for TraitSelectionStatus {}
+
+impl TraitSelectionStatus {
+    pub const fn tag(self) -> usize {
+        match self {
+            TraitSelectionStatus::Selected => 0,
+            TraitSelectionStatus::Assumed => 1,
+            TraitSelectionStatus::Unavailable => 2,
+            TraitSelectionStatus::Pending => 3,
+            TraitSelectionStatus::Denied => 4,
+        }
+    }
+}
+
+impl Eq for TraitSelectionStatus {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Provenance of a trait member under a checked trait selection.
+pub enum ImplMemberOrigin {
+    Override,
+    InheritedDefault,
+    Assumed,
+    Unavailable,
+}
+
+impl Copy for ImplMemberOrigin {}
+
+impl ImplMemberOrigin {
+    pub const fn tag(self) -> usize {
+        match self {
+            ImplMemberOrigin::Override => 0,
+            ImplMemberOrigin::InheritedDefault => 1,
+            ImplMemberOrigin::Assumed => 2,
+            ImplMemberOrigin::Unavailable => 3,
+        }
+    }
+}
+
+impl Eq for ImplMemberOrigin {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
 /// Category of a reflected declaration handle.
 pub enum DeclKind {
     Mod,
@@ -1206,6 +1476,560 @@ pub fn attr_val_str_byte_at(_ v: AttrVal, _ byte_index: usize) -> u8 uses (Refle
     __reflect_attr_val_str_byte_at(v, byte_index)
 }
 
+// ---------------------------------------------------------------------------
+// Functions, signatures, and effective parameters
+// ---------------------------------------------------------------------------
+
+/// Captures a resolved function item (preserving generic instantiations).
+/// Rejects closures, constructors, function pointers, and opaque callbacks.
+pub fn function_of<F>(_ f: F) -> FuncItem uses (Reflect) {
+    __reflect_function_of(f)
+}
+
+/// Opens a visible `DeclKind::Func` declaration as an uninstantiated `FuncItem`.
+pub fn decl_as_func(_ d: Decl) -> FuncItem uses (Reflect) {
+    __reflect_decl_as_func(d)
+}
+
+/// Returns the canonical declaration handle for function item `f`.
+pub fn func_decl(_ f: FuncItem) -> Decl uses (Reflect) {
+    __reflect_func_decl(f)
+}
+
+/// Compares two function items by canonical declaration and instantiation args.
+pub fn func_eq(_ a: FuncItem, _ b: FuncItem) -> bool uses (Reflect) {
+    __reflect_func_eq(a, b)
+}
+
+/// Returns `true` when `f` carries instantiated generic arguments.
+pub fn func_is_instantiated(_ f: FuncItem) -> bool uses (Reflect) {
+    __reflect_func_is_instantiated(f)
+}
+
+/// Returns the source diagnostic anchor for function item `f`.
+pub fn func_site(_ f: FuncItem) -> SourceSite uses (Reflect) {
+    __reflect_func_site(f)
+}
+
+/// Returns `true` when the declaration of `f` has a function body.
+pub fn func_has_body(_ f: FuncItem) -> bool uses (Reflect) {
+    __reflect_func_has_body(f)
+}
+
+/// Opens the checked body graph of `f`. Requires the separate `Bodies`
+/// capability in addition to `Reflect`.
+pub fn body_of(_ f: FuncItem) -> Body uses (Reflect, Bodies) {
+    __reflect_body_of(f)
+}
+
+/// Returns the number of source-written generic parameters on `f` (including
+/// inherited parent parameters for methods).
+pub fn func_generic_param_count(_ f: FuncItem) -> usize uses (Reflect) {
+    __reflect_func_generic_param_count(f)
+}
+
+/// Returns whether generic parameter `index` on `f` is a type or const param.
+pub fn func_generic_param_kind(_ f: FuncItem, _ index: usize) -> GenericParamKind uses (Reflect) {
+    __reflect_func_generic_param_kind(f, index)
+}
+
+/// Returns the declared identifier name of generic parameter `index` on `f`.
+pub fn func_generic_param_name(_ f: FuncItem, _ index: usize) -> Ident uses (Reflect) {
+    __reflect_func_generic_param_name(f, index)
+}
+
+/// Returns the formal type parameter binder at `index` on `f`.
+pub fn func_generic_param_ty(_ f: FuncItem, _ index: usize) -> Type uses (Reflect) {
+    __reflect_func_generic_param_ty(f, index)
+}
+
+/// Returns the declared type of const generic parameter `index` on `f`.
+pub fn func_generic_param_const_ty(_ f: FuncItem, _ index: usize) -> Type uses (Reflect) {
+    __reflect_func_generic_param_const_ty(f, index)
+}
+
+/// Returns the number of source-visible generic arguments on `f`.
+pub fn func_generic_arg_count(_ f: FuncItem) -> usize uses (Reflect) {
+    __reflect_func_generic_arg_count(f)
+}
+
+/// Returns whether generic argument `index` on `f` is a type or const arg.
+pub fn func_generic_arg_kind(_ f: FuncItem, _ index: usize) -> GenericParamKind uses (Reflect) {
+    __reflect_func_generic_arg_kind(f, index)
+}
+
+/// Returns generic type argument `index` on `f`.
+pub fn func_generic_type_arg(_ f: FuncItem, _ index: usize) -> Type uses (Reflect) {
+    __reflect_func_generic_type_arg(f, index)
+}
+
+/// Returns generic const argument `index` on `f`.
+pub fn func_generic_const_arg(_ f: FuncItem, _ index: usize) -> ConstArg uses (Reflect) {
+    __reflect_func_generic_const_arg(f, index)
+}
+
+/// Returns the return type of `f` (instantiated when `f` is instantiated).
+pub fn func_return_ty(_ f: FuncItem) -> Type uses (Reflect) {
+    __reflect_func_return_ty(f)
+}
+
+/// Returns `true` when `f` declares a `self` receiver parameter.
+pub fn func_has_receiver(_ f: FuncItem) -> bool uses (Reflect) {
+    __reflect_func_has_receiver(f)
+}
+
+/// Returns the receiver type of `f`.
+pub fn func_receiver_ty(_ f: FuncItem) -> Type uses (Reflect) {
+    __reflect_func_receiver_ty(f)
+}
+
+/// Returns the number of declared parameters on `f`.
+pub fn func_param_count(_ f: FuncItem) -> usize uses (Reflect) {
+    __reflect_func_param_count(f)
+}
+
+/// Returns `true` when declared parameter `index` is the `self` receiver.
+pub fn func_param_is_receiver(_ f: FuncItem, _ index: usize) -> bool uses (Reflect) {
+    __reflect_func_param_is_receiver(f, index)
+}
+
+/// Returns `true` when declared parameter `index` has a written identifier name.
+pub fn func_param_has_name(_ f: FuncItem, _ index: usize) -> bool uses (Reflect) {
+    __reflect_func_param_has_name(f, index)
+}
+
+/// Returns the written identifier name of declared parameter `index`.
+pub fn func_param_name(_ f: FuncItem, _ index: usize) -> Ident uses (Reflect) {
+    __reflect_func_param_name(f, index)
+}
+
+/// Returns `true` when declared parameter `index` has an external call label.
+pub fn func_param_has_label(_ f: FuncItem, _ index: usize) -> bool uses (Reflect) {
+    __reflect_func_param_has_label(f, index)
+}
+
+/// Returns the external call label of declared parameter `index`.
+pub fn func_param_label(_ f: FuncItem, _ index: usize) -> Ident uses (Reflect) {
+    __reflect_func_param_label(f, index)
+}
+
+/// Returns `true` when declared parameter `index` suppresses its label with `_`.
+pub fn func_param_is_label_suppressed(_ f: FuncItem, _ index: usize) -> bool uses (Reflect) {
+    __reflect_func_param_is_label_suppressed(f, index)
+}
+
+/// Returns `true` when declared parameter `index` is a spread parameter (`..A`).
+pub fn func_param_is_spread(_ f: FuncItem, _ index: usize) -> bool uses (Reflect) {
+    __reflect_func_param_is_spread(f, index)
+}
+
+/// Returns the passing mode of declared parameter `index`.
+pub fn func_param_mode(_ f: FuncItem, _ index: usize) -> ParamMode uses (Reflect) {
+    __reflect_func_param_mode(f, index)
+}
+
+/// Returns the type of declared parameter `index`.
+pub fn func_param_ty(_ f: FuncItem, _ index: usize) -> Type uses (Reflect) {
+    __reflect_func_param_ty(f, index)
+}
+
+/// Returns the source diagnostic anchor for declared parameter `index`.
+pub fn func_param_site(_ f: FuncItem, _ index: usize) -> SourceSite uses (Reflect) {
+    __reflect_func_param_site(f, index)
+}
+
+/// Reports whether effective parameters after spread expansion are exact.
+pub fn func_effective_params_status(_ f: FuncItem) -> EffectiveParamsStatus uses (Reflect) {
+    __reflect_func_effective_params_status(f)
+}
+
+/// Returns the number of effective parameters when status is `Exact`.
+pub fn func_effective_param_count(_ f: FuncItem) -> usize uses (Reflect) {
+    __reflect_func_effective_param_count(f)
+}
+
+/// Returns the declared parameter index from which effective parameter `index` originated.
+pub fn func_effective_param_declared_index(_ f: FuncItem, _ index: usize) -> usize uses (Reflect) {
+    __reflect_func_effective_param_declared_index(f, index)
+}
+
+/// Returns the passing mode of effective parameter `index`.
+pub fn func_effective_param_mode(_ f: FuncItem, _ index: usize) -> ParamMode uses (Reflect) {
+    __reflect_func_effective_param_mode(f, index)
+}
+
+/// Returns the type of effective parameter `index`.
+pub fn func_effective_param_ty(_ f: FuncItem, _ index: usize) -> Type uses (Reflect) {
+    __reflect_func_effective_param_ty(f, index)
+}
+
+/// Returns `true` when effective parameter `index` has an external call label.
+pub fn func_effective_param_has_label(_ f: FuncItem, _ index: usize) -> bool uses (Reflect) {
+    __reflect_func_effective_param_has_label(f, index)
+}
+
+/// Returns the external call label of effective parameter `index`.
+pub fn func_effective_param_label(_ f: FuncItem, _ index: usize) -> Ident uses (Reflect) {
+    __reflect_func_effective_param_label(f, index)
+}
+
+// ---------------------------------------------------------------------------
+// Declared and resolved effects
+// ---------------------------------------------------------------------------
+
+/// Returns the number of declared `uses` entries written on `f`.
+pub fn func_declared_effect_count(_ f: FuncItem) -> usize uses (Reflect) {
+    __reflect_func_declared_effect_count(f)
+}
+
+/// Returns declared `uses` entry `index` on `f`.
+pub fn func_declared_effect(_ f: FuncItem, _ index: usize) -> EffectDecl uses (Reflect) {
+    __reflect_func_declared_effect(f, index)
+}
+
+/// Returns `true` when declared effect `e` has an explicit binding name.
+pub fn effect_decl_has_explicit_name(_ e: EffectDecl) -> bool uses (Reflect) {
+    __reflect_effect_decl_has_explicit_name(e)
+}
+
+/// Returns the binding name of declared effect `e`.
+pub fn effect_decl_name(_ e: EffectDecl) -> Ident uses (Reflect) {
+    __reflect_effect_decl_name(e)
+}
+
+/// Returns the resolved key kind of declared effect `e`.
+pub fn effect_decl_key_kind(_ e: EffectDecl) -> EffectKeyKind uses (Reflect) {
+    __reflect_effect_decl_key_kind(e)
+}
+
+/// Returns the key type of a `Type`-keyed declared effect `e`.
+pub fn effect_decl_key_ty(_ e: EffectDecl) -> Type uses (Reflect) {
+    __reflect_effect_decl_key_ty(e)
+}
+
+/// Returns the trait declaration of a `Trait`- or `Row`-keyed declared effect `e`.
+pub fn effect_decl_key_trait(_ e: EffectDecl) -> Decl uses (Reflect) {
+    __reflect_effect_decl_key_trait(e)
+}
+
+/// Returns the row identifier name of a `Row`-keyed declared effect `e`.
+pub fn effect_decl_row_name(_ e: EffectDecl) -> Ident uses (Reflect) {
+    __reflect_effect_decl_row_name(e)
+}
+
+/// Returns the mutability marker of declared effect `e`.
+pub fn effect_decl_mutability(_ e: EffectDecl) -> EffectMutability uses (Reflect) {
+    __reflect_effect_decl_mutability(e)
+}
+
+/// Returns the source diagnostic anchor for declared effect `e`.
+pub fn effect_decl_site(_ e: EffectDecl) -> SourceSite uses (Reflect) {
+    __reflect_effect_decl_site(e)
+}
+
+/// Returns the aggregate status of resolved effect requirements on `f`.
+/// Never reports `Resolved` when any row is abstract, blocked, pending, or missing.
+pub fn func_resolved_effects_status(_ f: FuncItem) -> EffectStatus uses (Reflect) {
+    __reflect_func_resolved_effects_status(f)
+}
+
+/// Returns the number of resolved effect entries (including non-resolved row
+/// entries) on `f`.
+pub fn func_resolved_effect_count(_ f: FuncItem) -> usize uses (Reflect) {
+    __reflect_func_resolved_effect_count(f)
+}
+
+/// Returns resolved effect entry `index` on `f`.
+pub fn func_resolved_effect(_ f: FuncItem, _ index: usize) -> EffectReq uses (Reflect) {
+    __reflect_func_resolved_effect(f, index)
+}
+
+/// Returns the resolution status of effect requirement `r`.
+pub fn effect_req_status(_ r: EffectReq) -> EffectStatus uses (Reflect) {
+    __reflect_effect_req_status(r)
+}
+
+/// Returns the binding name of effect requirement `r`.
+pub fn effect_req_name(_ r: EffectReq) -> Ident uses (Reflect) {
+    __reflect_effect_req_name(r)
+}
+
+/// Returns the key kind of effect requirement `r`.
+pub fn effect_req_key_kind(_ r: EffectReq) -> EffectKeyKind uses (Reflect) {
+    __reflect_effect_req_key_kind(r)
+}
+
+/// Returns the key type of a `Type`-keyed effect requirement `r`.
+pub fn effect_req_key_ty(_ r: EffectReq) -> Type uses (Reflect) {
+    __reflect_effect_req_key_ty(r)
+}
+
+/// Returns the trait declaration of a `Trait`- or `Row`-keyed effect requirement `r`.
+pub fn effect_req_key_trait(_ r: EffectReq) -> Decl uses (Reflect) {
+    __reflect_effect_req_key_trait(r)
+}
+
+/// Returns the row identifier name of a `Row`-keyed effect requirement `r`.
+pub fn effect_req_row_name(_ r: EffectReq) -> Ident uses (Reflect) {
+    __reflect_effect_req_row_name(r)
+}
+
+/// Returns the mutability marker of effect requirement `r`.
+pub fn effect_req_mutability(_ r: EffectReq) -> EffectMutability uses (Reflect) {
+    __reflect_effect_req_mutability(r)
+}
+
+/// Returns `true` when effect requirement `r` originated from row expansion.
+pub fn effect_req_is_from_row(_ r: EffectReq) -> bool uses (Reflect) {
+    __reflect_effect_req_is_from_row(r)
+}
+
+/// Returns the declared `uses` entry index that produced effect requirement `r`.
+pub fn effect_req_declared_index(_ r: EffectReq) -> usize uses (Reflect) {
+    __reflect_effect_req_declared_index(r)
+}
+
+/// Returns the source diagnostic anchor for effect requirement `r`.
+pub fn effect_req_site(_ r: EffectReq) -> SourceSite uses (Reflect) {
+    __reflect_effect_req_site(r)
+}
+
+// ---------------------------------------------------------------------------
+// Constraints and structured predicate references
+// ---------------------------------------------------------------------------
+
+/// Returns the number of declared constraints on function item `f`.
+pub fn func_constraint_count(_ f: FuncItem) -> usize uses (Reflect) {
+    __reflect_func_constraint_count(f)
+}
+
+/// Returns declared constraint `index` on function item `f`.
+pub fn func_constraint(_ f: FuncItem, _ index: usize) -> PredicateRef uses (Reflect) {
+    __reflect_func_constraint(f, index)
+}
+
+/// Returns the number of declared constraints on visible declaration `d`.
+pub fn decl_constraint_count(_ d: Decl) -> usize uses (Reflect) {
+    __reflect_decl_constraint_count(d)
+}
+
+/// Returns declared constraint `index` on visible declaration `d`.
+pub fn decl_constraint(_ d: Decl, _ index: usize) -> PredicateRef uses (Reflect) {
+    __reflect_decl_constraint(d, index)
+}
+
+/// Returns the structural category of predicate `p`.
+pub fn predicate_kind(_ p: PredicateRef) -> PredicateKind uses (Reflect) {
+    __reflect_predicate_kind(p)
+}
+
+/// Returns the subject type of predicate `p`.
+pub fn predicate_subject(_ p: PredicateRef) -> Type uses (Reflect) {
+    __reflect_predicate_subject(p)
+}
+
+/// Returns the trait declaration of a `TraitBound` predicate `p`.
+pub fn predicate_trait(_ p: PredicateRef) -> Decl uses (Reflect) {
+    __reflect_predicate_trait(p)
+}
+
+/// Returns the number of trait arguments (including `Self`) on predicate `p`.
+pub fn predicate_trait_arg_count(_ p: PredicateRef) -> usize uses (Reflect) {
+    __reflect_predicate_trait_arg_count(p)
+}
+
+/// Returns whether trait argument `index` on predicate `p` is a type or const.
+pub fn predicate_trait_arg_kind(_ p: PredicateRef, _ index: usize) -> GenericParamKind uses (Reflect) {
+    __reflect_predicate_trait_arg_kind(p, index)
+}
+
+/// Returns trait type argument `index` on predicate `p`.
+pub fn predicate_trait_type_arg(_ p: PredicateRef, _ index: usize) -> Type uses (Reflect) {
+    __reflect_predicate_trait_type_arg(p, index)
+}
+
+/// Returns trait const argument `index` on predicate `p`.
+pub fn predicate_trait_const_arg(_ p: PredicateRef, _ index: usize) -> ConstArg uses (Reflect) {
+    __reflect_predicate_trait_const_arg(p, index)
+}
+
+/// Returns the mutability marker of a `TraitBound` predicate `p`.
+pub fn predicate_mutability(_ p: PredicateRef) -> EffectMutability uses (Reflect) {
+    __reflect_predicate_mutability(p)
+}
+
+/// Returns the kind bound of a `KindBound` predicate `p`.
+pub fn predicate_bound_kind(_ p: PredicateRef) -> KindView uses (Reflect) {
+    __reflect_predicate_bound_kind(p)
+}
+
+/// Returns the source diagnostic anchor for predicate `p`.
+pub fn predicate_site(_ p: PredicateRef) -> SourceSite uses (Reflect) {
+    __reflect_predicate_site(p)
+}
+
+// ---------------------------------------------------------------------------
+// Traits, associated items, and checked trait selections
+// ---------------------------------------------------------------------------
+
+/// Returns the formal `Self` parameter of visible trait `d`.
+pub fn trait_self_param(_ d: Decl) -> Type uses (Reflect) {
+    __reflect_trait_self_param(d)
+}
+
+/// Returns the number of supertrait bounds declared on visible trait `d`.
+pub fn trait_super_count(_ d: Decl) -> usize uses (Reflect) {
+    __reflect_trait_super_count(d)
+}
+
+/// Returns supertrait bound `index` on visible trait `d`.
+pub fn trait_super(_ d: Decl, _ index: usize) -> PredicateRef uses (Reflect) {
+    __reflect_trait_super(d, index)
+}
+
+/// Returns the number of methods declared on visible trait `d`.
+pub fn trait_method_count(_ d: Decl) -> usize uses (Reflect) {
+    __reflect_trait_method_count(d)
+}
+
+/// Returns method `index` on visible trait `d` as an uninstantiated `FuncItem`.
+pub fn trait_method(_ d: Decl, _ index: usize) -> FuncItem uses (Reflect) {
+    __reflect_trait_method(d, index)
+}
+
+/// Returns `true` when method `index` on visible trait `d` provides a default body.
+pub fn trait_method_has_default(_ d: Decl, _ index: usize) -> bool uses (Reflect) {
+    __reflect_trait_method_has_default(d, index)
+}
+
+/// Returns the number of associated types declared on visible trait `d`.
+pub fn trait_assoc_type_count(_ d: Decl) -> usize uses (Reflect) {
+    __reflect_trait_assoc_type_count(d)
+}
+
+/// Returns the name of associated type `index` on visible trait `d`.
+pub fn trait_assoc_type_name(_ d: Decl, _ index: usize) -> Ident uses (Reflect) {
+    __reflect_trait_assoc_type_name(d, index)
+}
+
+/// Returns the kind of associated type `index` on visible trait `d`.
+pub fn trait_assoc_type_kind(_ d: Decl, _ index: usize) -> KindView uses (Reflect) {
+    __reflect_trait_assoc_type_kind(d, index)
+}
+
+/// Returns `true` when associated type `index` on visible trait `d` has a default.
+pub fn trait_assoc_type_has_default(_ d: Decl, _ index: usize) -> bool uses (Reflect) {
+    __reflect_trait_assoc_type_has_default(d, index)
+}
+
+/// Returns the default type of associated type `index` on visible trait `d`.
+pub fn trait_assoc_type_default(_ d: Decl, _ index: usize) -> Type uses (Reflect) {
+    __reflect_trait_assoc_type_default(d, index)
+}
+
+/// Returns the source diagnostic anchor for associated type `index` on trait `d`.
+pub fn trait_assoc_type_site(_ d: Decl, _ index: usize) -> SourceSite uses (Reflect) {
+    __reflect_trait_assoc_type_site(d, index)
+}
+
+/// Returns the number of associated constants declared on visible trait `d`.
+pub fn trait_assoc_const_count(_ d: Decl) -> usize uses (Reflect) {
+    __reflect_trait_assoc_const_count(d)
+}
+
+/// Returns the name of associated constant `index` on visible trait `d`.
+pub fn trait_assoc_const_name(_ d: Decl, _ index: usize) -> Ident uses (Reflect) {
+    __reflect_trait_assoc_const_name(d, index)
+}
+
+/// Returns the declared type of associated constant `index` on visible trait `d`.
+pub fn trait_assoc_const_ty(_ d: Decl, _ index: usize) -> Type uses (Reflect) {
+    __reflect_trait_assoc_const_ty(d, index)
+}
+
+/// Returns `true` when associated constant `index` on visible trait `d` has a
+/// default value expression, without executing it.
+pub fn trait_assoc_const_has_default(_ d: Decl, _ index: usize) -> bool uses (Reflect) {
+    __reflect_trait_assoc_const_has_default(d, index)
+}
+
+/// Returns the source diagnostic anchor for associated constant `index` on trait `d`.
+pub fn trait_assoc_const_site(_ d: Decl, _ index: usize) -> SourceSite uses (Reflect) {
+    __reflect_trait_assoc_const_site(d, index)
+}
+
+/// Returns the number of effect rows declared on visible trait `d`.
+pub fn trait_row_count(_ d: Decl) -> usize uses (Reflect) {
+    __reflect_trait_row_count(d)
+}
+
+/// Returns the name of effect row `index` on visible trait `d`.
+pub fn trait_row_name(_ d: Decl, _ index: usize) -> Ident uses (Reflect) {
+    __reflect_trait_row_name(d, index)
+}
+
+/// Reports whether function item `f` carries an already-checked trait
+/// selection or names a trait method declaration.
+pub fn func_has_trait_selection(_ f: FuncItem) -> bool uses (Reflect) {
+    __reflect_func_has_trait_selection(f)
+}
+
+/// Returns the already-checked trait selection attached to function item `f`.
+/// Inaccessible traits, targets, or arguments report `TraitSelectionStatus::Denied`.
+pub fn func_trait_selection(_ f: FuncItem) -> TraitSelection uses (Reflect) {
+    __reflect_func_trait_selection(f)
+}
+
+/// Returns the already-checked trait selection for a structured `TraitBound`
+/// predicate without running fresh solver queries.
+pub fn predicate_selection(_ p: PredicateRef) -> TraitSelection uses (Reflect) {
+    __reflect_predicate_selection(p)
+}
+
+/// Returns the checked outcome status of trait selection `s`.
+pub fn trait_selection_status(_ s: TraitSelection) -> TraitSelectionStatus uses (Reflect) {
+    __reflect_trait_selection_status(s)
+}
+
+/// Returns the trait declaration handle for selection `s`.
+pub fn trait_selection_trait(_ s: TraitSelection) -> Decl uses (Reflect) {
+    __reflect_trait_selection_trait(s)
+}
+
+/// Returns the subject type for selection `s`.
+pub fn trait_selection_self_ty(_ s: TraitSelection) -> Type uses (Reflect) {
+    __reflect_trait_selection_self_ty(s)
+}
+
+/// Reports whether method `index` comes from an override, an inherited default,
+/// an assumption, or is unavailable under selection `s`.
+pub fn trait_selection_method_origin(_ s: TraitSelection, _ index: usize) -> ImplMemberOrigin uses (Reflect) {
+    __reflect_trait_selection_method_origin(s, index)
+}
+
+/// Returns the selected method item at `index` for selection `s`.
+pub fn trait_selection_method(_ s: TraitSelection, _ index: usize) -> FuncItem uses (Reflect) {
+    __reflect_trait_selection_method(s, index)
+}
+
+/// Reports whether associated type `index` comes from an override, an inherited
+/// default, an assumption, or is unavailable under selection `s`.
+pub fn trait_selection_assoc_type_origin(_ s: TraitSelection, _ index: usize) -> ImplMemberOrigin uses (Reflect) {
+    __reflect_trait_selection_assoc_type_origin(s, index)
+}
+
+/// Returns the selected associated type at `index` for selection `s`.
+pub fn trait_selection_assoc_type(_ s: TraitSelection, _ index: usize) -> Type uses (Reflect) {
+    __reflect_trait_selection_assoc_type(s, index)
+}
+
+/// Reports whether associated constant `index` comes from an override, an
+/// inherited default, an assumption, or is unavailable under selection `s`,
+/// without executing its default or override body.
+pub fn trait_selection_assoc_const_origin(_ s: TraitSelection, _ index: usize) -> ImplMemberOrigin uses (Reflect) {
+    __reflect_trait_selection_assoc_const_origin(s, index)
+}
+
 extern {
     const fn __reflect_type_name(_ t: Type) -> Ident
     const fn __reflect_arity(_ t: Type) -> usize
@@ -1286,4 +2110,109 @@ extern {
     const fn __reflect_attr_val_usize(_ v: AttrVal) -> usize
     const fn __reflect_attr_val_str_len(_ v: AttrVal) -> usize
     const fn __reflect_attr_val_str_byte_at(_ v: AttrVal, _ byte_index: usize) -> u8
+    const fn __reflect_function_of<F>(_ f: F) -> FuncItem
+    const fn __reflect_decl_as_func(_ d: Decl) -> FuncItem
+    const fn __reflect_func_decl(_ f: FuncItem) -> Decl
+    const fn __reflect_func_eq(_ a: FuncItem, _ b: FuncItem) -> bool
+    const fn __reflect_func_is_instantiated(_ f: FuncItem) -> bool
+    const fn __reflect_func_site(_ f: FuncItem) -> SourceSite
+    const fn __reflect_func_has_body(_ f: FuncItem) -> bool
+    const fn __reflect_body_of(_ f: FuncItem) -> Body
+    const fn __reflect_func_generic_param_count(_ f: FuncItem) -> usize
+    const fn __reflect_func_generic_param_kind(_ f: FuncItem, _ index: usize) -> GenericParamKind
+    const fn __reflect_func_generic_param_name(_ f: FuncItem, _ index: usize) -> Ident
+    const fn __reflect_func_generic_param_ty(_ f: FuncItem, _ index: usize) -> Type
+    const fn __reflect_func_generic_param_const_ty(_ f: FuncItem, _ index: usize) -> Type
+    const fn __reflect_func_generic_arg_count(_ f: FuncItem) -> usize
+    const fn __reflect_func_generic_arg_kind(_ f: FuncItem, _ index: usize) -> GenericParamKind
+    const fn __reflect_func_generic_type_arg(_ f: FuncItem, _ index: usize) -> Type
+    const fn __reflect_func_generic_const_arg(_ f: FuncItem, _ index: usize) -> ConstArg
+    const fn __reflect_func_return_ty(_ f: FuncItem) -> Type
+    const fn __reflect_func_has_receiver(_ f: FuncItem) -> bool
+    const fn __reflect_func_receiver_ty(_ f: FuncItem) -> Type
+    const fn __reflect_func_param_count(_ f: FuncItem) -> usize
+    const fn __reflect_func_param_is_receiver(_ f: FuncItem, _ index: usize) -> bool
+    const fn __reflect_func_param_has_name(_ f: FuncItem, _ index: usize) -> bool
+    const fn __reflect_func_param_name(_ f: FuncItem, _ index: usize) -> Ident
+    const fn __reflect_func_param_has_label(_ f: FuncItem, _ index: usize) -> bool
+    const fn __reflect_func_param_label(_ f: FuncItem, _ index: usize) -> Ident
+    const fn __reflect_func_param_is_label_suppressed(_ f: FuncItem, _ index: usize) -> bool
+    const fn __reflect_func_param_is_spread(_ f: FuncItem, _ index: usize) -> bool
+    const fn __reflect_func_param_mode(_ f: FuncItem, _ index: usize) -> ParamMode
+    const fn __reflect_func_param_ty(_ f: FuncItem, _ index: usize) -> Type
+    const fn __reflect_func_param_site(_ f: FuncItem, _ index: usize) -> SourceSite
+    const fn __reflect_func_effective_params_status(_ f: FuncItem) -> EffectiveParamsStatus
+    const fn __reflect_func_effective_param_count(_ f: FuncItem) -> usize
+    const fn __reflect_func_effective_param_declared_index(_ f: FuncItem, _ index: usize) -> usize
+    const fn __reflect_func_effective_param_mode(_ f: FuncItem, _ index: usize) -> ParamMode
+    const fn __reflect_func_effective_param_ty(_ f: FuncItem, _ index: usize) -> Type
+    const fn __reflect_func_effective_param_has_label(_ f: FuncItem, _ index: usize) -> bool
+    const fn __reflect_func_effective_param_label(_ f: FuncItem, _ index: usize) -> Ident
+    const fn __reflect_func_declared_effect_count(_ f: FuncItem) -> usize
+    const fn __reflect_func_declared_effect(_ f: FuncItem, _ index: usize) -> EffectDecl
+    const fn __reflect_effect_decl_has_explicit_name(_ e: EffectDecl) -> bool
+    const fn __reflect_effect_decl_name(_ e: EffectDecl) -> Ident
+    const fn __reflect_effect_decl_key_kind(_ e: EffectDecl) -> EffectKeyKind
+    const fn __reflect_effect_decl_key_ty(_ e: EffectDecl) -> Type
+    const fn __reflect_effect_decl_key_trait(_ e: EffectDecl) -> Decl
+    const fn __reflect_effect_decl_row_name(_ e: EffectDecl) -> Ident
+    const fn __reflect_effect_decl_mutability(_ e: EffectDecl) -> EffectMutability
+    const fn __reflect_effect_decl_site(_ e: EffectDecl) -> SourceSite
+    const fn __reflect_func_resolved_effects_status(_ f: FuncItem) -> EffectStatus
+    const fn __reflect_func_resolved_effect_count(_ f: FuncItem) -> usize
+    const fn __reflect_func_resolved_effect(_ f: FuncItem, _ index: usize) -> EffectReq
+    const fn __reflect_effect_req_status(_ r: EffectReq) -> EffectStatus
+    const fn __reflect_effect_req_name(_ r: EffectReq) -> Ident
+    const fn __reflect_effect_req_key_kind(_ r: EffectReq) -> EffectKeyKind
+    const fn __reflect_effect_req_key_ty(_ r: EffectReq) -> Type
+    const fn __reflect_effect_req_key_trait(_ r: EffectReq) -> Decl
+    const fn __reflect_effect_req_row_name(_ r: EffectReq) -> Ident
+    const fn __reflect_effect_req_mutability(_ r: EffectReq) -> EffectMutability
+    const fn __reflect_effect_req_is_from_row(_ r: EffectReq) -> bool
+    const fn __reflect_effect_req_declared_index(_ r: EffectReq) -> usize
+    const fn __reflect_effect_req_site(_ r: EffectReq) -> SourceSite
+    const fn __reflect_func_constraint_count(_ f: FuncItem) -> usize
+    const fn __reflect_func_constraint(_ f: FuncItem, _ index: usize) -> PredicateRef
+    const fn __reflect_decl_constraint_count(_ d: Decl) -> usize
+    const fn __reflect_decl_constraint(_ d: Decl, _ index: usize) -> PredicateRef
+    const fn __reflect_predicate_kind(_ p: PredicateRef) -> PredicateKind
+    const fn __reflect_predicate_subject(_ p: PredicateRef) -> Type
+    const fn __reflect_predicate_trait(_ p: PredicateRef) -> Decl
+    const fn __reflect_predicate_trait_arg_count(_ p: PredicateRef) -> usize
+    const fn __reflect_predicate_trait_arg_kind(_ p: PredicateRef, _ index: usize) -> GenericParamKind
+    const fn __reflect_predicate_trait_type_arg(_ p: PredicateRef, _ index: usize) -> Type
+    const fn __reflect_predicate_trait_const_arg(_ p: PredicateRef, _ index: usize) -> ConstArg
+    const fn __reflect_predicate_mutability(_ p: PredicateRef) -> EffectMutability
+    const fn __reflect_predicate_bound_kind(_ p: PredicateRef) -> KindView
+    const fn __reflect_predicate_site(_ p: PredicateRef) -> SourceSite
+    const fn __reflect_trait_self_param(_ d: Decl) -> Type
+    const fn __reflect_trait_super_count(_ d: Decl) -> usize
+    const fn __reflect_trait_super(_ d: Decl, _ index: usize) -> PredicateRef
+    const fn __reflect_trait_method_count(_ d: Decl) -> usize
+    const fn __reflect_trait_method(_ d: Decl, _ index: usize) -> FuncItem
+    const fn __reflect_trait_method_has_default(_ d: Decl, _ index: usize) -> bool
+    const fn __reflect_trait_assoc_type_count(_ d: Decl) -> usize
+    const fn __reflect_trait_assoc_type_name(_ d: Decl, _ index: usize) -> Ident
+    const fn __reflect_trait_assoc_type_kind(_ d: Decl, _ index: usize) -> KindView
+    const fn __reflect_trait_assoc_type_has_default(_ d: Decl, _ index: usize) -> bool
+    const fn __reflect_trait_assoc_type_default(_ d: Decl, _ index: usize) -> Type
+    const fn __reflect_trait_assoc_type_site(_ d: Decl, _ index: usize) -> SourceSite
+    const fn __reflect_trait_assoc_const_count(_ d: Decl) -> usize
+    const fn __reflect_trait_assoc_const_name(_ d: Decl, _ index: usize) -> Ident
+    const fn __reflect_trait_assoc_const_ty(_ d: Decl, _ index: usize) -> Type
+    const fn __reflect_trait_assoc_const_has_default(_ d: Decl, _ index: usize) -> bool
+    const fn __reflect_trait_assoc_const_site(_ d: Decl, _ index: usize) -> SourceSite
+    const fn __reflect_trait_row_count(_ d: Decl) -> usize
+    const fn __reflect_trait_row_name(_ d: Decl, _ index: usize) -> Ident
+    const fn __reflect_func_has_trait_selection(_ f: FuncItem) -> bool
+    const fn __reflect_func_trait_selection(_ f: FuncItem) -> TraitSelection
+    const fn __reflect_predicate_selection(_ p: PredicateRef) -> TraitSelection
+    const fn __reflect_trait_selection_status(_ s: TraitSelection) -> TraitSelectionStatus
+    const fn __reflect_trait_selection_trait(_ s: TraitSelection) -> Decl
+    const fn __reflect_trait_selection_self_ty(_ s: TraitSelection) -> Type
+    const fn __reflect_trait_selection_method_origin(_ s: TraitSelection, _ index: usize) -> ImplMemberOrigin
+    const fn __reflect_trait_selection_method(_ s: TraitSelection, _ index: usize) -> FuncItem
+    const fn __reflect_trait_selection_assoc_type_origin(_ s: TraitSelection, _ index: usize) -> ImplMemberOrigin
+    const fn __reflect_trait_selection_assoc_type(_ s: TraitSelection, _ index: usize) -> Type
+    const fn __reflect_trait_selection_assoc_const_origin(_ s: TraitSelection, _ index: usize) -> ImplMemberOrigin
 }

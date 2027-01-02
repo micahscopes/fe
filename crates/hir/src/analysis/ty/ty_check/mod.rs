@@ -1967,6 +1967,7 @@ fn typed_body_for_bodyless_func<'db>(
         value_path_refs: SecondaryMap::new(),
         type_construct_lowerings: BTreeMap::new(),
         semantic_expr_lowering: BTreeMap::new(),
+        function_item_callables: BTreeMap::new(),
         record_init_lowering: SecondaryMap::new(),
         closure_infos: SecondaryMap::new(),
         resolved_field_index: SecondaryMap::new(),
@@ -5759,6 +5760,7 @@ mod typed_body_tables {
         pub(super) value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
         pub(super) type_construct_lowerings: BTreeMap<ExprId, TypeConstructLowering<'db>>,
         pub(super) semantic_expr_lowering: BTreeMap<ExprId, SemanticExprLowering<'db>>,
+        pub(super) function_item_callables: BTreeMap<ExprId, Callable<'db>>,
         pub(super) record_init_lowering: SecondaryMap<ExprId, Option<RecordInitLowering<'db>>>,
         pub(super) closure_infos: SecondaryMap<ExprId, Option<ClosureInfo<'db>>>,
         pub(super) resolved_field_index: SecondaryMap<ExprId, Option<u16>>,
@@ -6285,6 +6287,9 @@ impl<'db> TypedBody<'db> {
         for lowering in self.tables.semantic_expr_lowering.values() {
             lowering.visit_with(visitor);
         }
+        for callable in self.tables.function_item_callables.values() {
+            callable.visit_with(visitor);
+        }
         for lowering in self.tables.record_init_lowering.values().flatten() {
             lowering.visit_with(visitor);
         }
@@ -6358,6 +6363,9 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
         this.semantic_expr_lowering
             .values_mut()
             .for_each(|lowering| *lowering = lowering.clone().fold_with(db, folder));
+        this.function_item_callables
+            .values_mut()
+            .for_each(|callable| *callable = callable.clone().fold_with(db, folder));
         this.record_init_lowering
             .values_mut()
             .flatten()
@@ -6443,6 +6451,9 @@ impl<'db> TypedBody<'db> {
             .values_mut()
             .flat_map(SemanticExprLowering::callables_mut)
         {
+            callable.bind_evidence(db, bound);
+        }
+        for callable in tables.function_item_callables.values_mut() {
             callable.bind_evidence(db, bound);
         }
         for plan in tables.for_loop_plans.values_mut().flatten() {
@@ -6980,6 +6991,10 @@ impl<'db> TypedBody<'db> {
                 method: callable, ..
             } => Some(callable),
         }
+    }
+
+    pub fn function_item_callable(&self, expr: ExprId) -> Option<&Callable<'db>> {
+        self.tables.function_item_callables.get(&expr)
     }
 
     pub fn code_region_ref(
@@ -8580,6 +8595,7 @@ impl<'db> TypedBody<'db> {
             value_path_refs: SecondaryMap::new(),
             type_construct_lowerings: BTreeMap::new(),
             semantic_expr_lowering: BTreeMap::new(),
+            function_item_callables: BTreeMap::new(),
             record_init_lowering: SecondaryMap::new(),
             closure_infos: SecondaryMap::new(),
             resolved_field_index: SecondaryMap::new(),

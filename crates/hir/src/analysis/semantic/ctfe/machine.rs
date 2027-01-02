@@ -2,6 +2,11 @@
 // put them just past clippy's 128-byte `Err` threshold.
 #![allow(clippy::result_large_err)]
 
+type EffectiveParamsSummary<'db> = (
+    &'static str,
+    Vec<(usize, &'static str, TyId<'db>, Option<String>)>,
+);
+
 use common::ingot::Ingot;
 use cranelift_entity::EntityRef;
 use num_bigint::{BigInt, BigUint, Sign};
@@ -888,6 +893,12 @@ enum CtfeConstKind<'db> {
         ty: TyId<'db>,
         file: common::file::AssetFile,
     },
+    FuncItemEvidence {
+        ty: TyId<'db>,
+        trait_inst: Option<crate::analysis::ty::trait_def::TraitInstId<'db>>,
+        trait_evidence: Option<crate::analysis::ty::evidence::EvidenceId<'db>>,
+        bound_evidence: Option<crate::analysis::ty::evidence::EvidenceList<'db>>,
+    },
 }
 
 #[derive(Clone)]
@@ -906,6 +917,32 @@ impl<'db> CtfeConstValue<'db> {
     fn bool(value: bool) -> Self {
         Self {
             kind: CtfeConstKind::Bool(value),
+        }
+    }
+
+    fn decl_formal_type_val(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Self {
+        Self {
+            kind: CtfeConstKind::Type(SemTypeValue::reflected_decl_formal(db, ty)),
+        }
+    }
+
+    fn reflected_type_val(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Self {
+        Self {
+            kind: CtfeConstKind::Type(SemTypeValue::reflected(db, ty)),
+        }
+    }
+
+    fn type_val_for_decl_formal(
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+        is_decl_formal: bool,
+    ) -> Self {
+        Self {
+            kind: CtfeConstKind::Type(SemTypeValue::reflected_inheriting_formal(
+                db,
+                ty,
+                is_decl_formal,
+            )),
         }
     }
 
@@ -992,7 +1029,8 @@ impl<'db> CtfeConstValue<'db> {
             | CtfeConstKind::Bool(_)
             | CtfeConstKind::Int { .. }
             | CtfeConstKind::Bytes { .. }
-            | CtfeConstKind::Meta { .. } => false,
+            | CtfeConstKind::Meta { .. }
+            | CtfeConstKind::FuncItemEvidence { .. } => false,
         }
     }
 
@@ -1158,7 +1196,9 @@ impl<'db> CtfeConstValue<'db> {
                     value: value.clone(),
                 },
             ),
-            CtfeConstKind::Asset { ty, .. } => struct_const(db, *ty, Box::new([])),
+            CtfeConstKind::Asset { ty, .. } | CtfeConstKind::FuncItemEvidence { ty, .. } => {
+                struct_const(db, *ty, Box::new([]))
+            }
         }
     }
 
@@ -1167,7 +1207,9 @@ impl<'db> CtfeConstValue<'db> {
             CtfeConstKind::Interned(value) => sem_const_ty(db, value.value()),
             CtfeConstKind::Unit => TyId::unit(db),
             CtfeConstKind::Type(ty) => ty.value_ty(db),
-            CtfeConstKind::Meta { ty, .. } | CtfeConstKind::Asset { ty, .. } => *ty,
+            CtfeConstKind::Meta { ty, .. }
+            | CtfeConstKind::Asset { ty, .. }
+            | CtfeConstKind::FuncItemEvidence { ty, .. } => *ty,
             CtfeConstKind::Bool(_) => TyId::bool(db),
             CtfeConstKind::Int { ty, .. }
             | CtfeConstKind::Bytes { ty, .. }
@@ -2513,7 +2555,30 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 }
             }
             SExpr::CodeRegionRef { .. } => Err(CtfeError::NotConstEvaluable { origin }.into()),
-            SExpr::Const(SConst::Value(value)) => Ok(CtfeValue::concrete(self.db, value)),
+            SExpr::Const(SConst::Value(value)) => {
+                if let SemConstValue::Struct { ty, fields } = value.value().value(self.db)
+                    && fields.is_empty()
+                    && ty.is_func(self.db)
+                    && let SemOrigin::Expr(expr) = origin
+                {
+                    let typed_body = self.frames[frame_idx]
+                        .body
+                        .owner
+                        .key(self.db)
+                        .instantiate_typed_body(self.db);
+                    let callable = typed_body.function_item_callable(expr);
+                    Ok(CtfeValue::Value(CtfeConstValue {
+                        kind: CtfeConstKind::FuncItemEvidence {
+                            ty: *ty,
+                            trait_inst: callable.and_then(|c| c.trait_inst()),
+                            trait_evidence: callable.and_then(|c| c.evidence()),
+                            bound_evidence: callable.and_then(|c| c.bound_evidence()),
+                        },
+                    }))
+                } else {
+                    Ok(CtfeValue::concrete(self.db, value))
+                }
+            }
             SExpr::Const(SConst::Description(value)) => self.load_sem_const(value, origin),
             SExpr::Const(SConst::Evidence(value)) => {
                 let SemConstValue::Description(template) = value.value(self.db) else {
@@ -3384,19 +3449,27 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(size)))
     }
 
+    fn expect_type_val(
+        &self,
+        value: &CtfeConstValue<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<SemTypeValue<'db>, CtfeError<'db>> {
+        match &value.kind {
+            CtfeConstKind::Type(ty) => Ok(*ty),
+            CtfeConstKind::Interned(verified) => match verified.value().value(self.db) {
+                SemConstValue::Type(ty) => Ok(*ty),
+                _ => Err(CtfeError::NotConstEvaluable { origin }),
+            },
+            _ => Err(CtfeError::NotConstEvaluable { origin }),
+        }
+    }
+
     fn expect_type_const(
         &self,
         value: &CtfeConstValue<'db>,
         origin: SemOrigin<'db>,
     ) -> Result<TyId<'db>, CtfeError<'db>> {
-        match &value.kind {
-            CtfeConstKind::Type(ty) => Ok(ty.represented),
-            CtfeConstKind::Interned(verified) => match verified.value().value(self.db) {
-                SemConstValue::Type(ty) => Ok(ty.represented),
-                _ => Err(CtfeError::NotConstEvaluable { origin }),
-            },
-            _ => Err(CtfeError::NotConstEvaluable { origin }),
-        }
+        self.expect_type_val(value, origin).map(|ty| ty.represented)
     }
 
     fn record_reflected_ty(
@@ -4085,6 +4158,33 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         ty: TyId<'db>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, TyId<'db>> {
+        self.require_reflection_type_inner(requirement, instance, ty, false, origin)
+    }
+
+    fn require_reflection_type_val(
+        &mut self,
+        requirement: ReflectionRequirement<'db>,
+        instance: SemanticInstance<'db>,
+        ty_val: SemTypeValue<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, TyId<'db>> {
+        self.require_reflection_type_inner(
+            requirement,
+            instance,
+            ty_val.represented,
+            ty_val.is_decl_formal(),
+            origin,
+        )
+    }
+
+    fn require_reflection_type_inner(
+        &mut self,
+        requirement: ReflectionRequirement<'db>,
+        instance: SemanticInstance<'db>,
+        ty: TyId<'db>,
+        allow_decl_formal: bool,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, TyId<'db>> {
         let ty = normalize_ty(
             self.db,
             ty,
@@ -4138,16 +4238,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             requirement,
             ReflectionRequirement::SizeOf | ReflectionRequirement::Describe
         );
-        let is_decl_formal = matches!(ty.data(self.db), TyData::TyParam(param) if matches!(
-            param.owner,
-            crate::hir_def::scope_graph::ScopeId::Item(
-                ItemKind::Struct(_)
-                    | ItemKind::Enum(_)
-                    | ItemKind::TypeAlias(_)
-                    | ItemKind::Func(_)
-                    | ItemKind::Trait(_)
-            )
-        ));
+        let is_decl_formal = allow_decl_formal
+            && ty.has_param(self.db)
+            && crate::analysis::ty::const_ty::reflection_decl_formal_ground(self.db, ty);
         let opaque = is_decl_formal || (ty.has_param(self.db) && reflection_ground(self.db, ty));
         if opaque
             && (layout
@@ -4248,14 +4341,30 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             })
     }
 
+    fn reflect_shape_arg_val(
+        &mut self,
+        instance: SemanticInstance<'db>,
+        arg: &CtfeConstValue<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, (TyId<'db>, bool)> {
+        let ty_val = self.expect_type_val(arg, origin)?;
+        let ty = self.require_reflection_type_val(
+            ReflectionRequirement::Shape,
+            instance,
+            ty_val,
+            origin,
+        )?;
+        Ok((ty, ty_val.is_decl_formal()))
+    }
+
     fn reflect_shape_arg(
         &mut self,
         instance: SemanticInstance<'db>,
         arg: &CtfeConstValue<'db>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, TyId<'db>> {
-        let ty = self.expect_type_const(arg, origin)?;
-        self.require_reflection_type(ReflectionRequirement::Shape, instance, ty, origin)
+        self.reflect_shape_arg_val(instance, arg, origin)
+            .map(|(ty, _)| ty)
     }
 
     fn eval_reflect_intrinsic(
@@ -4279,18 +4388,18 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let [lhs, rhs] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
-                let lhs_ty = self.expect_type_const(lhs, origin)?;
-                let rhs_ty = self.expect_type_const(rhs, origin)?;
-                let lhs_ty = self.require_reflection_type(
+                let lhs_val = self.expect_type_val(lhs, origin)?;
+                let rhs_val = self.expect_type_val(rhs, origin)?;
+                let lhs_ty = self.require_reflection_type_val(
                     ReflectionRequirement::Identity,
                     instance,
-                    lhs_ty,
+                    lhs_val,
                     origin,
                 )?;
-                let rhs_ty = self.require_reflection_type(
+                let rhs_ty = self.require_reflection_type_val(
                     ReflectionRequirement::Identity,
                     instance,
-                    rhs_ty,
+                    rhs_val,
                     origin,
                 )?;
                 Ok(CtfeConstValue::bool(
@@ -4302,11 +4411,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let [arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
-                let ty = self.expect_type_const(arg, origin)?;
-                let ty = self.require_reflection_type(
+                let ty_val = self.expect_type_val(arg, origin)?;
+                let ty = self.require_reflection_type_val(
                     ReflectionRequirement::SizeOf,
                     instance,
-                    ty,
+                    ty_val,
                     origin,
                 )?;
                 let size = self.reflect_type_size_bytes(ty, origin)?;
@@ -4330,11 +4439,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let [arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
-                let ty = self.expect_type_const(arg, origin)?;
-                let ty = self.require_reflection_type(
+                let ty_val = self.expect_type_val(arg, origin)?;
+                let ty = self.require_reflection_type_val(
                     ReflectionRequirement::Describe,
                     instance,
-                    ty,
+                    ty_val,
                     origin,
                 )?;
                 self.eval_reflect_describe(instance, ty, result_ty, origin)
@@ -4343,9 +4452,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let [ty_arg, idx_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
-                let ty = self.reflect_shape_arg(instance, ty_arg, origin)?;
+                let (ty, inherit_formal) = self.reflect_shape_arg_val(instance, ty_arg, origin)?;
                 let index = self.expect_usize_const(idx_arg, origin)?;
-                self.eval_reflect_field_type(instance, ty, index, origin)
+                self.eval_reflect_field_type(instance, ty, index, inherit_formal, origin)
             }
             ReflectIntrinsic::FieldCount => {
                 let [ty_arg] = args else {
@@ -4738,10 +4847,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let [ty_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
-                let ty = self.reflect_shape_arg(instance, ty_arg, origin)?;
+                let (ty, inherit_formal) = self.reflect_shape_arg_val(instance, ty_arg, origin)?;
                 let (head, _) = ty.decompose_ty_app(self.db);
                 Ok(CtfeConstValue {
-                    kind: CtfeConstKind::Type(SemTypeValue::reflected(self.db, head)),
+                    kind: CtfeConstKind::Type(SemTypeValue::reflected_inheriting_formal(
+                        self.db,
+                        head,
+                        inherit_formal,
+                    )),
                 })
             }
             ReflectIntrinsic::AppArgCount => {
@@ -4760,7 +4873,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let [ty_arg, idx_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
-                let ty = self.reflect_shape_arg(instance, ty_arg, origin)?;
+                let (ty, inherit_formal) = self.reflect_shape_arg_val(instance, ty_arg, origin)?;
                 let index = self.expect_usize_const(idx_arg, origin)?;
                 let (_, applied_args) = ty.decompose_ty_app(self.db);
                 let Some(&arg_ty) = applied_args.get(index) else {
@@ -4777,7 +4890,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 // A phantom argument need not share the enclosing type's runtime shape.
                 self.check_type_value_shape(arg_ty, origin)?;
                 Ok(CtfeConstValue {
-                    kind: CtfeConstKind::Type(SemTypeValue::reflected(self.db, arg_ty)),
+                    kind: CtfeConstKind::Type(SemTypeValue::reflected_inheriting_formal(
+                        self.db,
+                        arg_ty,
+                        inherit_formal,
+                    )),
                 })
             }
             ReflectIntrinsic::DeclOf => {
@@ -5199,7 +5316,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let [ty_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
-                let ty = self.reflect_shape_arg(instance, ty_arg, origin)?;
+                let (ty, inherit_formal) = self.reflect_shape_arg_val(instance, ty_arg, origin)?;
                 let (base, app_args) = ty.decompose_ty_app(self.db);
                 if !matches!(
                     base.data(self.db),
@@ -5212,7 +5329,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }
                     .into());
                 }
-                self.validate_reflected_field_ty(instance, ty, app_args[0], origin)
+                self.validate_reflected_field_ty_with_formal(
+                    instance,
+                    ty,
+                    app_args[0],
+                    inherit_formal,
+                    origin,
+                )
             }
             ReflectIntrinsic::ArrayLen => {
                 let [ty_arg] = args else {
@@ -5319,11 +5442,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let [ty_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
-                let ty = self.expect_type_const(ty_arg, origin)?;
-                let ty = self.require_reflection_type(
+                let ty_val = self.expect_type_val(ty_arg, origin)?;
+                let ty = self.require_reflection_type_val(
                     ReflectionRequirement::Identity,
                     instance,
-                    ty,
+                    ty_val,
                     origin,
                 )?;
                 Ok(CtfeConstValue::meta(
@@ -5545,7 +5668,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     .into());
                 }
                 Ok(CtfeConstValue {
-                    kind: CtfeConstKind::Type(SemTypeValue::reflected(self.db, param_ty)),
+                    kind: CtfeConstKind::Type(SemTypeValue::reflected_decl_formal(
+                        self.db, param_ty,
+                    )),
                 })
             }
             ReflectIntrinsic::DeclGenericParamConstTy => {
@@ -5566,14 +5691,18 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }
                     .into());
                 };
-                let declared_ty = self.require_reflection_type(
+                let declared_ty = self.require_reflection_type_inner(
                     ReflectionRequirement::Identity,
                     instance,
                     const_ty.ty(self.db),
+                    true,
                     origin,
                 )?;
                 Ok(CtfeConstValue {
-                    kind: CtfeConstKind::Type(SemTypeValue::reflected(self.db, declared_ty)),
+                    kind: CtfeConstKind::Type(SemTypeValue::reflected_decl_formal(
+                        self.db,
+                        declared_ty,
+                    )),
                 })
             }
             ReflectIntrinsic::DeclGenericParamConst => {
@@ -5629,7 +5758,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let [ty_arg, idx_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
-                let ty = self.reflect_shape_arg(instance, ty_arg, origin)?;
+                let (ty, inherit_formal) = self.reflect_shape_arg_val(instance, ty_arg, origin)?;
                 let index = self.expect_usize_const(idx_arg, origin)?;
                 let (_, applied_args) = ty.decompose_ty_app(self.db);
                 let Some(&arg_ty) = applied_args.get(index) else {
@@ -5645,7 +5774,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 }
                 self.check_type_value_shape(arg_ty, origin)?;
                 Ok(CtfeConstValue {
-                    kind: CtfeConstKind::Type(SemTypeValue::reflected(self.db, arg_ty)),
+                    kind: CtfeConstKind::Type(SemTypeValue::reflected_inheriting_formal(
+                        self.db,
+                        arg_ty,
+                        inherit_formal,
+                    )),
                 })
             }
             ReflectIntrinsic::AppConstArg => {
@@ -6134,6 +6267,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 };
                 Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(byte)))
             }
+            other => self.eval_reflect_patch4_intrinsic(other, instance, result_ty, args, origin),
         }
     }
 
@@ -8744,6 +8878,29 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             .into(),
                     ));
                 }
+                crate::core::meta::SourceSiteTarget::FuncParam(func, idx) => {
+                    return Ok(Some(func.span().params().param(*idx).into()));
+                }
+                crate::core::meta::SourceSiteTarget::FuncEffect(func, idx) => {
+                    return Ok(Some(func.span().effects().param_idx(*idx).into()));
+                }
+                crate::core::meta::SourceSiteTarget::GenericParamBound(owner, ast_idx) => {
+                    return Ok(Some(owner.params_span().param(*ast_idx).into()));
+                }
+                crate::core::meta::SourceSiteTarget::WherePredicate(owner, pred_idx) => {
+                    return Ok(Some(
+                        owner.clause(self.db).span().predicate(*pred_idx).into(),
+                    ));
+                }
+                crate::core::meta::SourceSiteTarget::TraitAssocType(trait_, idx) => {
+                    return Ok(Some(trait_.span().item_list().assoc_type(*idx).into()));
+                }
+                crate::core::meta::SourceSiteTarget::TraitAssocConst(trait_, idx) => {
+                    return Ok(Some(trait_.span().item_list().assoc_const(*idx).into()));
+                }
+                crate::core::meta::SourceSiteTarget::TraitSuper(trait_, idx) => {
+                    return Ok(Some(trait_.span().super_traits().super_trait(*idx).into()));
+                }
             },
             _ => return Err(invalid()),
         };
@@ -8909,6 +9066,3239 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 ..
             } => Ok(*handle),
             _ => Err(CtfeError::NotConstEvaluable { origin }),
+        }
+    }
+
+    fn require_func_visible(
+        &self,
+        func: crate::hir_def::Func<'db>,
+        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), CtfeError<'db>> {
+        use crate::analysis::name_resolution::{is_scope_visible_from, is_ty_visible_from};
+        if !is_scope_visible_from(self.db, func.scope(), caller_scope) {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "function is not visible from caller scope".into(),
+            });
+        }
+        match func.scope().parent_item(self.db) {
+            Some(ItemKind::Trait(t)) => {
+                if !is_scope_visible_from(self.db, t.scope(), caller_scope) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "owning trait is not visible from caller scope".into(),
+                    });
+                }
+            }
+            Some(ItemKind::Impl(i)) => {
+                if !is_ty_visible_from(self.db, i.ty(self.db), caller_scope) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "owning impl target type is not visible from caller scope".into(),
+                    });
+                }
+            }
+            Some(ItemKind::ImplTrait(it)) => {
+                let trait_ok = it
+                    .trait_def(self.db)
+                    .is_some_and(|t| is_scope_visible_from(self.db, t.scope(), caller_scope));
+                if !trait_ok || !is_ty_visible_from(self.db, it.ty(self.db), caller_scope) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message:
+                            "owning impl trait or target type is not visible from caller scope"
+                                .into(),
+                    });
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn require_trait_decl(
+        &self,
+        decl: &crate::core::meta::DeclHandle<'db>,
+        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<crate::hir_def::Trait<'db>, CtfeError<'db>> {
+        self.require_decl_visible(decl.item, caller_scope, origin)?;
+        match decl.item {
+            ItemKind::Trait(t) => Ok(t),
+            _ => Err(CtfeError::InvalidOperation {
+                origin,
+                message: "expected a trait declaration".into(),
+            }),
+        }
+    }
+
+    fn expect_visible_func_item(
+        &self,
+        value: &CtfeConstValue<'db>,
+        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<crate::core::meta::FuncItemHandle<'db>, CtfeError<'db>> {
+        let handle = match value.materialize(self.db).value(self.db) {
+            SemConstValue::Meta {
+                value: crate::core::meta::MetaValue::FuncItem(handle),
+                ..
+            } => handle.clone(),
+            _ => return Err(CtfeError::NotConstEvaluable { origin }),
+        };
+        self.require_func_visible(handle.func, caller_scope, origin)?;
+        if handle.is_instantiated {
+            for &arg_ty in handle.args.iter().take(handle.source_arg_count) {
+                self.check_template_type_visible(arg_ty, caller_scope, origin)?;
+            }
+        }
+        Ok(handle)
+    }
+
+    fn expect_visible_effect_decl(
+        &self,
+        value: &CtfeConstValue<'db>,
+        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<crate::core::meta::EffectDeclHandle<'db>, CtfeError<'db>> {
+        let eff = match value.materialize(self.db).value(self.db) {
+            SemConstValue::Meta {
+                value: crate::core::meta::MetaValue::EffectDecl(handle),
+                ..
+            } => handle.clone(),
+            _ => return Err(CtfeError::NotConstEvaluable { origin }),
+        };
+        self.require_func_visible(eff.func, caller_scope, origin)?;
+        for &arg_ty in &eff.captured_args {
+            self.check_template_type_visible(arg_ty, caller_scope, origin)?;
+        }
+        Ok(eff)
+    }
+
+    fn expect_visible_effect_req(
+        &self,
+        value: &CtfeConstValue<'db>,
+        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<crate::core::meta::EffectReqHandle<'db>, CtfeError<'db>> {
+        let req = match value.materialize(self.db).value(self.db) {
+            SemConstValue::Meta {
+                value: crate::core::meta::MetaValue::EffectReq(handle),
+                ..
+            } => handle.clone(),
+            _ => return Err(CtfeError::NotConstEvaluable { origin }),
+        };
+        self.require_func_visible(req.func, caller_scope, origin)?;
+        for &arg_ty in &req.captured_args {
+            self.check_template_type_visible(arg_ty, caller_scope, origin)?;
+        }
+        Ok(req)
+    }
+
+    fn expect_visible_predicate_ref(
+        &self,
+        value: &CtfeConstValue<'db>,
+        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<crate::core::meta::PredicateRefHandle<'db>, CtfeError<'db>> {
+        let pred = match value.materialize(self.db).value(self.db) {
+            SemConstValue::Meta {
+                value: crate::core::meta::MetaValue::PredicateRef(handle),
+                ..
+            } => handle.clone(),
+            _ => return Err(CtfeError::NotConstEvaluable { origin }),
+        };
+        match pred.owner {
+            ItemKind::Func(f) => self.require_func_visible(f, caller_scope, origin)?,
+            other => self.require_decl_visible(other, caller_scope, origin)?,
+        }
+        for &arg_ty in &pred.captured_args {
+            self.check_template_type_visible(arg_ty, caller_scope, origin)?;
+        }
+        Ok(pred)
+    }
+
+    fn expect_trait_selection(
+        &self,
+        value: &CtfeConstValue<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<crate::core::meta::TraitSelectionHandle<'db>, CtfeError<'db>> {
+        match value.materialize(self.db).value(self.db) {
+            SemConstValue::Meta {
+                value: crate::core::meta::MetaValue::TraitSelection(handle),
+                ..
+            } => Ok(handle.clone()),
+            _ => Err(CtfeError::NotConstEvaluable { origin }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_func_item_handle_with_evidence(
+        &self,
+        func: crate::hir_def::Func<'db>,
+        raw_args: &[TyId<'db>],
+        is_instantiated: bool,
+        mode: Option<crate::analysis::ty::ty_def::BorrowKind>,
+        trait_inst: Option<crate::analysis::ty::trait_def::TraitInstId<'db>>,
+        trait_evidence: Option<crate::analysis::ty::evidence::EvidenceId<'db>>,
+        bound_evidence: Option<crate::analysis::ty::evidence::EvidenceList<'db>>,
+    ) -> crate::core::meta::FuncItemHandle<'db> {
+        let full_params =
+            crate::analysis::ty::ty_lower::collect_generic_params(self.db, func.into())
+                .params(self.db);
+        let source_params =
+            crate::analysis::ty::ty_lower::collect_source_generic_params(self.db, func.into())
+                .params(self.db);
+        let mut args = Vec::with_capacity(full_params.len());
+        for (idx, &param) in full_params.iter().enumerate() {
+            args.push(raw_args.get(idx).copied().unwrap_or(param));
+        }
+        crate::core::meta::FuncItemHandle(std::sync::Arc::new(crate::core::meta::FuncItemInner {
+            func,
+            args: args.into_boxed_slice(),
+            source_arg_count: source_params.len(),
+            is_instantiated,
+            mode,
+            trait_inst,
+            trait_evidence,
+            bound_evidence,
+        }))
+    }
+
+    fn make_func_item_handle(
+        &self,
+        func: crate::hir_def::Func<'db>,
+        raw_args: &[TyId<'db>],
+        is_instantiated: bool,
+        mode: Option<crate::analysis::ty::ty_def::BorrowKind>,
+    ) -> crate::core::meta::FuncItemHandle<'db> {
+        self.make_func_item_handle_with_evidence(
+            func,
+            raw_args,
+            is_instantiated,
+            mode,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn inst_func_ty(
+        &self,
+        handle: &crate::core::meta::FuncItemHandle<'db>,
+        ty: TyId<'db>,
+    ) -> TyId<'db> {
+        use crate::analysis::ty::binder::Binder;
+        use crate::hir_def::GenericParamOwner;
+        if !handle.is_instantiated {
+            return ty;
+        }
+        Binder::bind(GenericParamOwner::Func(handle.func), ty).instantiate(self.db, &handle.args)
+    }
+
+    fn inst_func_effect_key(
+        &self,
+        handle: &crate::core::meta::FuncItemHandle<'db>,
+        key: crate::core::semantic::EffectRequirementKey<'db>,
+    ) -> crate::core::semantic::EffectRequirementKey<'db> {
+        use crate::analysis::ty::binder::Binder;
+        use crate::hir_def::GenericParamOwner;
+        if !handle.is_instantiated {
+            return key;
+        }
+        Binder::bind(GenericParamOwner::Func(handle.func), key).instantiate(self.db, &handle.args)
+    }
+
+    fn mode_marker_to_mutability(
+        mode: crate::hir_def::ModeMarker,
+    ) -> crate::core::meta::EffectMutabilityData {
+        use crate::core::meta::EffectMutabilityData;
+        use crate::hir_def::ModeMarker;
+        match mode {
+            ModeMarker::None => EffectMutabilityData::Read,
+            ModeMarker::Mut => EffectMutabilityData::Mut,
+            ModeMarker::MaybeMut => EffectMutabilityData::MaybeMut,
+        }
+    }
+
+    fn effect_key_to_data(
+        &self,
+        key: crate::core::semantic::EffectRequirementKey<'db>,
+    ) -> crate::core::meta::EffectKeyData<'db> {
+        use crate::core::meta::EffectKeyData;
+        use crate::core::semantic::EffectRequirementKey;
+        match key {
+            EffectRequirementKey::Type(ty) => EffectKeyData::Type(ty),
+            EffectRequirementKey::Trait(inst) => EffectKeyData::Trait(inst),
+            EffectRequirementKey::Row(rk) => EffectKeyData::Row {
+                trait_def: rk.inst.def(self.db),
+                inst: rk.inst,
+                row_name: rk.name(self.db),
+            },
+            EffectRequirementKey::Other => EffectKeyData::Unresolved,
+        }
+    }
+
+    fn effect_key_kind_variant(key: &crate::core::meta::EffectKeyData<'db>) -> &'static str {
+        use crate::core::meta::EffectKeyData;
+        match key {
+            EffectKeyData::Type(_) => "Type",
+            EffectKeyData::Trait(_) => "Trait",
+            EffectKeyData::Row { .. } => "Row",
+            EffectKeyData::Unresolved => "Unresolved",
+        }
+    }
+
+    fn effect_mutability_variant(m: crate::core::meta::EffectMutabilityData) -> &'static str {
+        use crate::core::meta::EffectMutabilityData;
+        match m {
+            EffectMutabilityData::Read => "Read",
+            EffectMutabilityData::Mut => "Mut",
+            EffectMutabilityData::MaybeMut => "MaybeMut",
+        }
+    }
+
+    fn effect_status_variant(s: crate::core::meta::EffectStatusData) -> &'static str {
+        use crate::core::meta::EffectStatusData;
+        match s {
+            EffectStatusData::Resolved => "Resolved",
+            EffectStatusData::Abstract => "Abstract",
+            EffectStatusData::Blocked => "Blocked",
+            EffectStatusData::Pending => "Pending",
+            EffectStatusData::Missing => "Missing",
+        }
+    }
+
+    fn effect_status_severity(s: crate::core::meta::EffectStatusData) -> u8 {
+        use crate::core::meta::EffectStatusData;
+        match s {
+            EffectStatusData::Resolved => 0,
+            EffectStatusData::Abstract => 1,
+            EffectStatusData::Blocked => 2,
+            EffectStatusData::Pending => 3,
+            EffectStatusData::Missing => 4,
+        }
+    }
+
+    fn trait_inst_is_abstract(
+        &self,
+        inst: crate::analysis::ty::trait_def::TraitInstId<'db>,
+    ) -> bool {
+        inst.args(self.db)
+            .iter()
+            .any(|ty| ty.has_param(self.db) || ty.has_var(self.db) || ty.has_projection(self.db))
+    }
+
+    fn make_param_mode_enum(
+        &self,
+        scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        result_ty: TyId<'db>,
+        param: crate::core::semantic::FuncParamView<'db>,
+        mode: Option<crate::analysis::ty::ty_def::BorrowKind>,
+        origin: SemOrigin<'db>,
+    ) -> Result<CtfeConstValue<'db>, CtfeError<'db>> {
+        use crate::hir_def::FuncParamMode;
+        let variant = if param.is_maybe_mut(self.db) {
+            "MaybeMut"
+        } else {
+            match param.mode_at(self.db, mode) {
+                FuncParamMode::View => "View",
+                FuncParamMode::Mut => "Mut",
+                FuncParamMode::Own => "Own",
+            }
+        };
+        self.make_core_enum_unit(
+            scope,
+            result_ty,
+            &crate::analysis::ty::core_contract::PARAM_MODE_ENUM_SPEC,
+            variant,
+            origin,
+        )
+    }
+
+    fn collect_effective_params(
+        &self,
+        handle: &crate::core::meta::FuncItemHandle<'db>,
+    ) -> EffectiveParamsSummary<'db> {
+        use crate::analysis::ty::normalize::normalize_ty;
+        use crate::analysis::ty::shape::Shape;
+        use crate::analysis::ty::trait_resolution::PredicateListId;
+        use crate::analysis::ty::ty_def::BorrowKind;
+        use crate::hir_def::FuncParamMode;
+
+        let func = handle.func;
+        let param_count = func.params(self.db).count();
+        let assumptions = if handle.is_instantiated {
+            PredicateListId::empty_list(self.db)
+        } else {
+            crate::analysis::ty::trait_resolution::constraint::collect_func_decl_constraints(
+                self.db,
+                func.into(),
+                true,
+            )
+            .instantiate_identity()
+        };
+        let mut out = Vec::new();
+        for idx in 0..param_count {
+            let param = func.params(self.db).nth(idx).expect("param in bounds");
+            let raw_ty = match func.arg_ty(self.db, idx) {
+                Some(b) => self.inst_func_ty(handle, *b.skip_binder()),
+                None => return ("Unavailable", Vec::new()),
+            };
+            if param.hir(self.db).is_some_and(|p| p.is_spread()) {
+                let norm_ty = normalize_ty(self.db, raw_ty, func.scope(), assumptions);
+                if norm_ty.has_invalid(self.db) {
+                    return ("Unavailable", Vec::new());
+                }
+                let Some(shapes) = norm_ty.as_params_shape(self.db) else {
+                    return ("AbstractSpread", Vec::new());
+                };
+                for shape in shapes {
+                    let (mode_name, part_ty) = match shape {
+                        Shape::Owned(t) => ("Own", t),
+                        Shape::Access(BorrowKind::Ref, t) => ("View", t),
+                        Shape::Access(BorrowKind::Mut, t) => ("Mut", t),
+                        Shape::Tuple(elems) => {
+                            let elem_tys: Vec<TyId<'db>> =
+                                elems.iter().map(|s| s.erased_ty(self.db)).collect();
+                            ("View", TyId::tuple_with_elems(self.db, &elem_tys))
+                        }
+                        Shape::Sum { ty, .. } => ("View", ty),
+                        Shape::Opaque(_) => return ("AbstractSpread", Vec::new()),
+                    };
+                    out.push((idx, mode_name, part_ty, None));
+                }
+            } else {
+                let mode_name = if param.is_maybe_mut(self.db) {
+                    "MaybeMut"
+                } else {
+                    match param.mode_at(self.db, handle.mode) {
+                        FuncParamMode::View => "View",
+                        FuncParamMode::Mut => "Mut",
+                        FuncParamMode::Own => "Own",
+                    }
+                };
+                let label = param.label(self.db).map(|id| id.data(self.db).to_string());
+                out.push((idx, mode_name, raw_ty, label));
+            }
+        }
+        ("Exact", out)
+    }
+
+    fn func_declared_effect_handles(
+        &self,
+        handle: &crate::core::meta::FuncItemHandle<'db>,
+    ) -> Vec<crate::core::meta::EffectDeclHandle<'db>> {
+        use crate::analysis::ty::effects::{ResolvedEffectKey, resolve_effect_key};
+        use crate::core::meta::{
+            EffectDeclHandle, EffectDeclInner, EffectKeyData, SourceSiteHandle, SourceSiteTarget,
+        };
+        let func = handle.func;
+        let assumptions =
+            crate::analysis::ty::trait_resolution::constraint::collect_func_decl_constraints(
+                self.db,
+                func.into(),
+                true,
+            )
+            .instantiate_identity();
+        func.declared_effects(self.db)
+            .data(self.db)
+            .iter()
+            .enumerate()
+            .map(|(idx, effect)| {
+                let has_explicit_name = effect.name.is_some();
+                let binding_name = effect
+                    .binding_name(self.db)
+                    .map_or_else(|| "_effect".to_string(), |id| id.data(self.db).to_string());
+                let key = match effect.key_ty.to_opt() {
+                    Some(key_syntax) => {
+                        let resolved =
+                            resolve_effect_key(self.db, key_syntax, func.scope(), assumptions);
+                        match resolved {
+                            ResolvedEffectKey::Type(tk) => {
+                                EffectKeyData::Type(self.inst_func_ty(handle, tk.carrier))
+                            }
+                            ResolvedEffectKey::Trait(tk) => {
+                                use crate::analysis::ty::binder::Binder;
+                                use crate::hir_def::GenericParamOwner;
+                                let base_inst = tk.into_trait_inst(self.db);
+                                let inst = if handle.is_instantiated {
+                                    Binder::bind(GenericParamOwner::Func(func), base_inst)
+                                        .instantiate(self.db, &handle.args)
+                                } else {
+                                    base_inst
+                                };
+                                EffectKeyData::Trait(inst)
+                            }
+                            ResolvedEffectKey::Row(rk) => {
+                                use crate::analysis::ty::binder::Binder;
+                                use crate::hir_def::GenericParamOwner;
+                                let inst = if handle.is_instantiated {
+                                    Binder::bind(GenericParamOwner::Func(func), rk.inst)
+                                        .instantiate(self.db, &handle.args)
+                                } else {
+                                    rk.inst
+                                };
+                                EffectKeyData::Row {
+                                    trait_def: inst.def(self.db),
+                                    inst,
+                                    row_name: rk.name(self.db),
+                                }
+                            }
+                            ResolvedEffectKey::AmbiguousRow(_)
+                            | ResolvedEffectKey::Invalid
+                            | ResolvedEffectKey::Other => EffectKeyData::Unresolved,
+                        }
+                    }
+                    None => EffectKeyData::Unresolved,
+                };
+                let captured_args: Box<[TyId<'db>]> = if handle.is_instantiated {
+                    handle.args[..handle.source_arg_count].into()
+                } else {
+                    Box::new([])
+                };
+                EffectDeclHandle(std::sync::Arc::new(EffectDeclInner {
+                    func,
+                    index: idx,
+                    has_explicit_name,
+                    binding_name,
+                    key,
+                    mutability: Self::mode_marker_to_mutability(effect.mode),
+                    site: SourceSiteHandle {
+                        target: SourceSiteTarget::FuncEffect(func, idx),
+                    },
+                    captured_args,
+                    from_instantiated_func: handle.is_instantiated,
+                }))
+            })
+            .collect()
+    }
+
+    fn classify_row_status(
+        &self,
+        rk: crate::analysis::ty::effects::rows::RowKey<'db>,
+        solve_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
+    ) -> crate::core::meta::EffectStatusData {
+        use crate::analysis::ty::effects::rows::row_key_cycles;
+        use crate::analysis::ty::trait_def::{
+            DetailedImplSelection, ImplementorOrigin, resolve_trait_impl_instance_detailed,
+        };
+        use crate::analysis::ty::trait_resolution::TraitSolveCx;
+        use crate::core::meta::EffectStatusData;
+
+        if row_key_cycles(self.db, rk, solve_scope, assumptions) {
+            return EffectStatusData::Blocked;
+        }
+        let solve_cx = TraitSolveCx::new(self.db, solve_scope).with_assumptions(assumptions);
+        match resolve_trait_impl_instance_detailed(self.db, solve_cx, rk.inst) {
+            DetailedImplSelection::PendingDependency(_) => EffectStatusData::Pending,
+            DetailedImplSelection::Ambiguous
+            | DetailedImplSelection::Incomplete(_)
+            | DetailedImplSelection::MappingFailed(_) => EffectStatusData::Blocked,
+            DetailedImplSelection::Unique(resolved) => {
+                if resolved.selected().is_pending_derive(self.db) {
+                    EffectStatusData::Pending
+                } else if matches!(
+                    resolved.selected().origin(self.db),
+                    ImplementorOrigin::Assumption
+                ) {
+                    EffectStatusData::Abstract
+                } else {
+                    EffectStatusData::Blocked
+                }
+            }
+            DetailedImplSelection::NotFound => {
+                if self.trait_inst_is_abstract(rk.inst) {
+                    EffectStatusData::Abstract
+                } else {
+                    EffectStatusData::Missing
+                }
+            }
+        }
+    }
+
+    fn func_resolved_effect_handles(
+        &self,
+        handle: &crate::core::meta::FuncItemHandle<'db>,
+        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+    ) -> (
+        crate::core::meta::EffectStatusData,
+        Vec<crate::core::meta::EffectReqHandle<'db>>,
+    ) {
+        use crate::analysis::ty::effects::rows::expand_rows;
+        use crate::analysis::ty::trait_resolution::PredicateListId;
+        use crate::core::meta::{
+            EffectMutabilityData, EffectReqHandle, EffectReqInner, EffectStatusData,
+            SourceSiteHandle, SourceSiteTarget,
+        };
+        use crate::core::semantic::EffectRequirementKey;
+
+        let func = handle.func;
+        let decl_assumptions =
+            crate::analysis::ty::trait_resolution::constraint::collect_func_decl_constraints(
+                self.db,
+                func.into(),
+                true,
+            )
+            .instantiate_identity();
+        let (solve_scope, assumptions) = if handle.is_instantiated {
+            (caller_scope, PredicateListId::empty_list(self.db))
+        } else {
+            (func.scope(), decl_assumptions)
+        };
+        let reqs: Vec<_> = func
+            .effect_requirements(self.db, handle.mode)
+            .iter()
+            .cloned()
+            .map(|mut req| {
+                req.key = self.inst_func_effect_key(handle, req.key);
+                req
+            })
+            .collect();
+        let expansion = expand_rows(self.db, &reqs, solve_scope, assumptions);
+        let mut overall = EffectStatusData::Resolved;
+        let mut bump = |status: EffectStatusData| {
+            if Self::effect_status_severity(status) > Self::effect_status_severity(overall) {
+                overall = status;
+            }
+        };
+        let captured_args: Box<[TyId<'db>]> = if handle.is_instantiated {
+            handle.args[..handle.source_arg_count].into()
+        } else {
+            Box::new([])
+        };
+        let mut out = Vec::new();
+        for (idx, req) in reqs.iter().enumerate() {
+            let mutability = if req.is_mut {
+                EffectMutabilityData::Mut
+            } else {
+                EffectMutabilityData::Read
+            };
+            let declared_index = func.effect_origin(self.db, idx);
+            let is_from_row = func.effect_from_row(self.db, idx);
+            let site = SourceSiteHandle {
+                target: SourceSiteTarget::FuncEffect(func, declared_index),
+            };
+            match req.key {
+                EffectRequirementKey::Type(_) | EffectRequirementKey::Trait(_) => {
+                    out.push(EffectReqHandle(std::sync::Arc::new(EffectReqInner {
+                        func,
+                        status: EffectStatusData::Resolved,
+                        binding_name: req.binding_name.data(self.db).to_string(),
+                        key: self.effect_key_to_data(req.key.clone()),
+                        mutability,
+                        is_from_row,
+                        declared_index,
+                        site,
+                        captured_args: captured_args.clone(),
+                        from_instantiated_func: handle.is_instantiated,
+                    })));
+                }
+                EffectRequirementKey::Row(rk) => {
+                    if expansion.is_abstract(req.binding_idx) {
+                        let status = self.classify_row_status(rk, solve_scope, assumptions);
+                        bump(status);
+                        out.push(EffectReqHandle(std::sync::Arc::new(EffectReqInner {
+                            func,
+                            status,
+                            binding_name: req.binding_name.data(self.db).to_string(),
+                            key: self.effect_key_to_data(req.key.clone()),
+                            mutability,
+                            is_from_row: true,
+                            declared_index,
+                            site,
+                            captured_args: captured_args.clone(),
+                            from_instantiated_func: handle.is_instantiated,
+                        })));
+                    } else {
+                        for comp in expansion
+                            .components
+                            .iter()
+                            .filter(|c| c.path.entry == req.binding_idx)
+                        {
+                            let comp_status = match comp.requirement.key {
+                                EffectRequirementKey::Row(inner_rk) => {
+                                    self.classify_row_status(inner_rk, solve_scope, assumptions)
+                                }
+                                EffectRequirementKey::Other => EffectStatusData::Missing,
+                                EffectRequirementKey::Type(_) | EffectRequirementKey::Trait(_) => {
+                                    EffectStatusData::Resolved
+                                }
+                            };
+                            bump(comp_status);
+                            out.push(EffectReqHandle(std::sync::Arc::new(EffectReqInner {
+                                func,
+                                status: comp_status,
+                                binding_name: comp
+                                    .requirement
+                                    .binding_name
+                                    .data(self.db)
+                                    .to_string(),
+                                key: self.effect_key_to_data(comp.requirement.key.clone()),
+                                mutability: if comp.requirement.is_mut {
+                                    EffectMutabilityData::Mut
+                                } else {
+                                    EffectMutabilityData::Read
+                                },
+                                is_from_row: true,
+                                declared_index,
+                                site: site.clone(),
+                                captured_args: captured_args.clone(),
+                                from_instantiated_func: handle.is_instantiated,
+                            })));
+                        }
+                    }
+                }
+                EffectRequirementKey::Other => {
+                    bump(EffectStatusData::Missing);
+                    out.push(EffectReqHandle(std::sync::Arc::new(EffectReqInner {
+                        func,
+                        status: EffectStatusData::Missing,
+                        binding_name: req.binding_name.data(self.db).to_string(),
+                        key: self.effect_key_to_data(req.key.clone()),
+                        mutability,
+                        is_from_row,
+                        declared_index,
+                        site,
+                        captured_args: captured_args.clone(),
+                        from_instantiated_func: handle.is_instantiated,
+                    })));
+                }
+            }
+        }
+        (overall, out)
+    }
+
+    fn collect_decl_predicates(
+        &self,
+        item: ItemKind<'db>,
+        func_inst: Option<&crate::core::meta::FuncItemHandle<'db>>,
+    ) -> Vec<crate::core::meta::PredicateRefHandle<'db>> {
+        use crate::analysis::ty::binder::Binder;
+        use crate::analysis::ty::trait_resolution::constraint::{
+            PredicateSource, collect_func_decl_constraint_pairs, decl_constraint_pairs,
+        };
+        use crate::core::meta::{
+            EffectMutabilityData, PredicateRefHandle, PredicateRefInner, PredicateRefKind,
+            SourceSiteHandle, SourceSiteTarget,
+        };
+        use crate::hir_def::{
+            GenericParam, GenericParamOwner, TypeBound, WhereClauseOwner, WhereClausePredicate,
+        };
+
+        let pairs = match item {
+            ItemKind::Func(f) => collect_func_decl_constraint_pairs(self.db, f.into()),
+            ItemKind::Struct(s) => decl_constraint_pairs(self.db, s.into()).clone(),
+            ItemKind::Enum(e) => decl_constraint_pairs(self.db, e.into()).clone(),
+            ItemKind::Trait(t) => decl_constraint_pairs(self.db, t.into()).clone(),
+            _ => Vec::new(),
+        };
+        let captured_args: Box<[TyId<'db>]> = match func_inst {
+            Some(fh) if fh.is_instantiated => fh.args[..fh.source_arg_count].into(),
+            _ => Box::new([]),
+        };
+        let from_instantiated_func = func_inst.is_some_and(|fh| fh.is_instantiated);
+        let checked_goals_and_evidence: Option<(
+            crate::analysis::ty::trait_resolution::PredicateListId<'db>,
+            crate::analysis::ty::evidence::EvidenceList<'db>,
+        )> = func_inst.and_then(|fh| {
+            if !fh.is_instantiated {
+                return None;
+            }
+            let bound = fh.bound_evidence?;
+            let subst = crate::analysis::ty::ty_lower::CompleteSubst::for_owner(
+                self.db,
+                fh.func.into(),
+                fh.args.to_vec(),
+            )
+            .ok()?;
+            let sig = crate::analysis::ty::ty_check::func_signature(self.db, fh.func, fh.mode);
+            let mut inst_goals = Vec::with_capacity(sig.list(self.db).len());
+            for &g in sig.list(self.db) {
+                let g_inst =
+                    crate::analysis::ty::subst::substitute_complete(self.db, g, &subst).ok()?;
+                inst_goals.push(g_inst);
+            }
+            let goals =
+                crate::analysis::ty::trait_resolution::PredicateListId::new(self.db, inst_goals);
+            let solve_cx =
+                crate::analysis::ty::trait_resolution::TraitSolveCx::new(self.db, fh.func.scope());
+            let resolved_evidence =
+                crate::analysis::ty::evidence::instance_evidence(self.db, goals, bound, solve_cx);
+            Some((goals, resolved_evidence))
+        });
+        let mut out = Vec::new();
+        for (inst, source) in pairs {
+            let (mutability, site) = match source {
+                PredicateSource::GenericParamBound {
+                    owner,
+                    ast_idx,
+                    bound_idx,
+                } => {
+                    let mode = owner
+                        .params_list(self.db)
+                        .iter_with_ast_indices(self.db)
+                        .find(|(idx, _)| *idx == ast_idx)
+                        .and_then(|(_, p)| match p {
+                            GenericParam::Type(t) => t.bounds.get(bound_idx),
+                            GenericParam::Const(_) => None,
+                        })
+                        .and_then(|b| match b {
+                            TypeBound::Trait(_, m) => Some(*m),
+                            _ => None,
+                        })
+                        .unwrap_or(crate::hir_def::ModeMarker::None);
+                    (
+                        Self::mode_marker_to_mutability(mode),
+                        SourceSiteHandle {
+                            target: SourceSiteTarget::GenericParamBound(owner, ast_idx),
+                        },
+                    )
+                }
+                PredicateSource::WherePredicateBound {
+                    owner,
+                    pred_idx,
+                    bound_idx,
+                } => {
+                    let mode = owner
+                        .clause(self.db)
+                        .id
+                        .predicates(self.db)
+                        .get(pred_idx)
+                        .and_then(|p| match p {
+                            WhereClausePredicate::Type(tp) => tp.bounds.get(bound_idx),
+                            WhereClausePredicate::Const(_) => None,
+                        })
+                        .and_then(|b| match b {
+                            TypeBound::Trait(_, m) => Some(*m),
+                            _ => None,
+                        })
+                        .unwrap_or(crate::hir_def::ModeMarker::None);
+                    (
+                        Self::mode_marker_to_mutability(mode),
+                        SourceSiteHandle {
+                            target: SourceSiteTarget::WherePredicate(owner, pred_idx),
+                        },
+                    )
+                }
+            };
+            let inst = if let Some(fh) = func_inst
+                && fh.is_instantiated
+            {
+                Binder::bind(GenericParamOwner::Func(fh.func), inst).instantiate(self.db, &fh.args)
+            } else {
+                inst
+            };
+            let checked_evidence =
+                checked_goals_and_evidence
+                    .as_ref()
+                    .and_then(|(goals, ev_list)| {
+                        goals
+                            .list(self.db)
+                            .iter()
+                            .position(|&g| g == inst)
+                            .and_then(|pos| ev_list.get(self.db, pos))
+                    });
+            let mutability = if mutability == EffectMutabilityData::Read && inst.is_mut(self.db) {
+                EffectMutabilityData::Mut
+            } else {
+                mutability
+            };
+            out.push(PredicateRefHandle(std::sync::Arc::new(PredicateRefInner {
+                kind: PredicateRefKind::TraitBound { inst, mutability },
+                site,
+                owner: item,
+                from_instantiated_func,
+                captured_args: captured_args.clone(),
+                checked_evidence,
+            })));
+        }
+        // Also expose kind bounds written on generic parameter declarations.
+        if let Some(gp_owner) = GenericParamOwner::from_item_opt(item) {
+            for (ast_idx, param) in gp_owner.params_list(self.db).iter_with_ast_indices(self.db) {
+                if let GenericParam::Type(t) = param {
+                    for bound in &t.bounds {
+                        if let TypeBound::Kind(kind_bound) = bound {
+                            let subject = match kind_bound {
+                                crate::hir_def::Partial::Present(_) => {
+                                    crate::analysis::ty::ty_lower::collect_source_generic_params(
+                                        self.db, gp_owner,
+                                    )
+                                    .params(self.db)
+                                    .get(ast_idx)
+                                    .copied()
+                                    .map(|ty| {
+                                        if let Some(fh) = func_inst {
+                                            self.inst_func_ty(fh, ty)
+                                        } else {
+                                            ty
+                                        }
+                                    })
+                                }
+                                crate::hir_def::Partial::Absent => None,
+                            };
+                            let kind = match kind_bound {
+                                crate::hir_def::Partial::Present(kb) => {
+                                    crate::analysis::ty::ty_lower::lower_kind_in_bounds_in_scope(
+                                        self.db,
+                                        item.scope(),
+                                        std::slice::from_ref(bound),
+                                    )
+                                    .map(|k| (kb, k))
+                                    .map(|(_, k)| k)
+                                }
+                                crate::hir_def::Partial::Absent => None,
+                            };
+                            let pred_kind = match (subject, kind) {
+                                (Some(subject), Some(kind)) => {
+                                    PredicateRefKind::KindBound { subject, kind }
+                                }
+                                _ => PredicateRefKind::Opaque { subject },
+                            };
+                            out.push(PredicateRefHandle(std::sync::Arc::new(PredicateRefInner {
+                                kind: pred_kind,
+                                site: SourceSiteHandle {
+                                    target: SourceSiteTarget::GenericParamBound(gp_owner, ast_idx),
+                                },
+                                owner: item,
+                                from_instantiated_func,
+                                captured_args: captured_args.clone(),
+                                checked_evidence: None,
+                            })));
+                        }
+                    }
+                }
+            }
+        }
+        // Also expose kind bounds, const where-predicates, and any unlowered
+        // predicates so nothing is silently dropped.
+        if let Some(wc_owner) = match item {
+            ItemKind::Func(f) => Some(WhereClauseOwner::Func(f)),
+            ItemKind::Struct(s) => Some(WhereClauseOwner::Struct(s)),
+            ItemKind::Enum(e) => Some(WhereClauseOwner::Enum(e)),
+            ItemKind::Trait(t) => Some(WhereClauseOwner::Trait(t)),
+            _ => None,
+        } {
+            for (pred_idx, raw_pred) in wc_owner
+                .clause(self.db)
+                .id
+                .predicates(self.db)
+                .iter()
+                .enumerate()
+            {
+                if matches!(raw_pred, WhereClausePredicate::Const(_)) {
+                    out.push(PredicateRefHandle(std::sync::Arc::new(PredicateRefInner {
+                        kind: PredicateRefKind::Opaque { subject: None },
+                        site: SourceSiteHandle {
+                            target: SourceSiteTarget::WherePredicate(wc_owner, pred_idx),
+                        },
+                        owner: item,
+                        from_instantiated_func,
+                        captured_args: captured_args.clone(),
+                        checked_evidence: None,
+                    })));
+                }
+            }
+            for pred in wc_owner.clause(self.db).predicates(self.db) {
+                let raw_subject = pred.subject_ty(self.db).map(|ty| {
+                    if let Some(fh) = func_inst {
+                        self.inst_func_ty(fh, ty)
+                    } else {
+                        ty
+                    }
+                });
+                if let Some(kind) = pred.kind(self.db)
+                    && let Some(subject) = raw_subject
+                {
+                    out.push(PredicateRefHandle(std::sync::Arc::new(PredicateRefInner {
+                        kind: PredicateRefKind::KindBound { subject, kind },
+                        site: SourceSiteHandle {
+                            target: SourceSiteTarget::WherePredicate(wc_owner, pred.idx),
+                        },
+                        owner: item,
+                        from_instantiated_func,
+                        captured_args: captured_args.clone(),
+                        checked_evidence: None,
+                    })));
+                }
+                for b in pred.bounds(self.db) {
+                    if b.as_trait_inst(self.db).is_none() {
+                        out.push(PredicateRefHandle(std::sync::Arc::new(PredicateRefInner {
+                            kind: PredicateRefKind::Opaque {
+                                subject: raw_subject,
+                            },
+                            site: SourceSiteHandle {
+                                target: SourceSiteTarget::WherePredicate(wc_owner, pred.idx),
+                            },
+                            owner: item,
+                            from_instantiated_func,
+                            captured_args: captured_args.clone(),
+                            checked_evidence: None,
+                        })));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trait_selection_from_evidence(
+        &self,
+        trait_def: crate::hir_def::Trait<'db>,
+        trait_inst: crate::analysis::ty::trait_def::TraitInstId<'db>,
+        evidence: Option<crate::analysis::ty::evidence::EvidenceId<'db>>,
+        is_assumed_decl: bool,
+        from_decl_formal: bool,
+        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> crate::core::meta::TraitSelectionHandle<'db> {
+        use crate::analysis::name_resolution::is_scope_visible_from;
+        use crate::analysis::ty::evidence::Evidence;
+        use crate::analysis::ty::trait_def::ResolvedImplInstance;
+        use crate::core::meta::{
+            TraitSelectionHandle, TraitSelectionInner, TraitSelectionStatusData,
+        };
+
+        let self_ty = trait_inst.self_ty(self.db);
+        let inst_visible = is_scope_visible_from(self.db, trait_def.scope(), caller_scope)
+            && self
+                .check_template_type_visible(self_ty, caller_scope, origin)
+                .is_ok()
+            && trait_inst.args(self.db).iter().all(|&arg| {
+                self.check_template_type_visible(arg, caller_scope, origin)
+                    .is_ok()
+            })
+            && trait_inst.assoc_type_bindings(self.db).values().all(|&ty| {
+                self.check_template_type_visible(ty, caller_scope, origin)
+                    .is_ok()
+            });
+        if !inst_visible {
+            return TraitSelectionHandle(std::sync::Arc::new(TraitSelectionInner {
+                trait_def,
+                self_ty,
+                status: TraitSelectionStatusData::Denied,
+                resolved: None,
+                inst: None,
+                from_decl_formal: false,
+            }));
+        }
+        if is_assumed_decl {
+            return TraitSelectionHandle(std::sync::Arc::new(TraitSelectionInner {
+                trait_def,
+                self_ty,
+                status: TraitSelectionStatusData::Assumed,
+                resolved: None,
+                inst: Some(trait_inst),
+                from_decl_formal,
+            }));
+        }
+        match evidence.map(|ev| ev.data(self.db)) {
+            Some(Evidence::Impl {
+                selected,
+                instantiated,
+                ..
+            }) => {
+                let is_pending = selected.is_pending_derive(self.db)
+                    || matches!(
+                        selected.origin(self.db),
+                        crate::analysis::ty::trait_def::ImplementorOrigin::Hir(it)
+                            if it.scope().parent_module(self.db).is_some_and(|s| {
+                                matches!(s, crate::hir_def::scope_graph::ScopeId::Item(ItemKind::Mod(m)) if m.is_pending_mod(self.db))
+                            })
+                    );
+                if is_pending {
+                    TraitSelectionHandle(std::sync::Arc::new(TraitSelectionInner {
+                        trait_def,
+                        self_ty,
+                        status: TraitSelectionStatusData::Pending,
+                        resolved: None,
+                        inst: Some(trait_inst),
+                        from_decl_formal,
+                    }))
+                } else {
+                    TraitSelectionHandle(std::sync::Arc::new(TraitSelectionInner {
+                        trait_def,
+                        self_ty,
+                        status: TraitSelectionStatusData::Selected,
+                        resolved: Some(ResolvedImplInstance::new(
+                            *selected,
+                            *instantiated,
+                            trait_inst,
+                        )),
+                        inst: Some(trait_inst),
+                        from_decl_formal,
+                    }))
+                }
+            }
+            Some(Evidence::Assumption(_) | Evidence::AssocTyBound(_)) => {
+                TraitSelectionHandle(std::sync::Arc::new(TraitSelectionInner {
+                    trait_def,
+                    self_ty,
+                    status: TraitSelectionStatusData::Assumed,
+                    resolved: None,
+                    inst: Some(trait_inst),
+                    from_decl_formal,
+                }))
+            }
+            None => {
+                let status = if crate::core::meta_pending::has_pending_mods_in_graph(
+                    self.db,
+                    caller_scope.ingot_view(self.db),
+                ) {
+                    TraitSelectionStatusData::Pending
+                } else {
+                    TraitSelectionStatusData::Unavailable
+                };
+                TraitSelectionHandle(std::sync::Arc::new(TraitSelectionInner {
+                    trait_def,
+                    self_ty,
+                    status,
+                    resolved: None,
+                    inst: Some(trait_inst),
+                    from_decl_formal,
+                }))
+            }
+        }
+    }
+
+    fn trait_selection_visible(
+        &self,
+        sel: &crate::core::meta::TraitSelectionHandle<'db>,
+        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> bool {
+        if sel.status == crate::core::meta::TraitSelectionStatusData::Denied
+            || !crate::analysis::name_resolution::is_scope_visible_from(
+                self.db,
+                sel.trait_def.scope(),
+                caller_scope,
+            )
+            || self
+                .check_template_type_visible(sel.self_ty, caller_scope, origin)
+                .is_err()
+        {
+            return false;
+        }
+        let check_inst = |inst: crate::analysis::ty::trait_def::TraitInstId<'db>| {
+            inst.args(self.db).iter().all(|&arg| {
+                self.check_template_type_visible(arg, caller_scope, origin)
+                    .is_ok()
+            }) && inst.assoc_type_bindings(self.db).values().all(|&ty| {
+                self.check_template_type_visible(ty, caller_scope, origin)
+                    .is_ok()
+            })
+        };
+        if let Some(inst) = sel.inst
+            && !check_inst(inst)
+        {
+            return false;
+        }
+        if let Some(resolved) = sel.resolved
+            && !check_inst(resolved.trait_inst())
+        {
+            return false;
+        }
+        true
+    }
+
+    fn eval_reflect_patch4_intrinsic(
+        &mut self,
+        kind: ReflectIntrinsic,
+        instance: SemanticInstance<'db>,
+        result_ty: TyId<'db>,
+        args: &[CtfeConstValue<'db>],
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeConstValue<'db>> {
+        use crate::analysis::ty::trait_def::ImplementorOrigin;
+        use crate::analysis::ty::ty_def::Kind;
+        use crate::core::meta::{
+            DeclHandle, EffectKeyData, IdentHandle, KindViewHandle, MetaValue, PredicateRefHandle,
+            PredicateRefInner, PredicateRefKind, SourceSiteHandle, SourceSiteTarget,
+            TraitSelectionStatusData,
+        };
+        use crate::hir_def::CallableDef;
+
+        let owner_scope = instance.key(self.db).owner(self.db).scope();
+        let caller_scope = self.reflection_caller_scope(instance);
+
+        match kind {
+            ReflectIntrinsic::FunctionOf => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let (raw_fn_ty, trait_inst, trait_evidence, bound_evidence) = match &fn_arg.kind {
+                    CtfeConstKind::FuncItemEvidence {
+                        ty,
+                        trait_inst,
+                        trait_evidence,
+                        bound_evidence,
+                    } => (*ty, *trait_inst, *trait_evidence, *bound_evidence),
+                    _ => (fn_arg.ty(self.db), None, None, None),
+                };
+                let fn_ty = raw_fn_ty.as_view(self.db).unwrap_or(raw_fn_ty);
+                if fn_ty.has_var(self.db) {
+                    return Err(EvalStop::Blocked(BlockedInfo::new(
+                        ConstDemandKind::Reflection,
+                        ConstDependency::Type(fn_ty),
+                        origin,
+                    )));
+                }
+                let (base, raw_args) = fn_ty.decompose_ty_app(self.db);
+                let TyData::TyBase(TyBase::Func(CallableDef::Func(func))) = base.data(self.db)
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "`function_of` requires a resolved function item".into(),
+                    }
+                    .into());
+                };
+                self.require_func_visible(*func, caller_scope, origin)?;
+                let source_len = crate::analysis::ty::ty_lower::collect_source_generic_params(
+                    self.db,
+                    (*func).into(),
+                )
+                .params(self.db)
+                .len();
+                for &arg_ty in raw_args.iter().take(source_len) {
+                    self.require_reflection_type(
+                        ReflectionRequirement::Identity,
+                        instance,
+                        arg_ty,
+                        origin,
+                    )?;
+                    self.check_template_type_visible(arg_ty, caller_scope, origin)?;
+                }
+                let handle = self.make_func_item_handle_with_evidence(
+                    *func,
+                    raw_args,
+                    true,
+                    None,
+                    trait_inst,
+                    trait_evidence,
+                    bound_evidence,
+                );
+                Ok(CtfeConstValue::meta(result_ty, MetaValue::FuncItem(handle)))
+            }
+            ReflectIntrinsic::DeclAsFunc => {
+                let [decl_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let ItemKind::Func(func) = decl.item else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "declaration is not a function".into(),
+                    }
+                    .into());
+                };
+                self.require_func_visible(func, caller_scope, origin)?;
+                let handle = self.make_func_item_handle(func, &[], false, None);
+                Ok(CtfeConstValue::meta(result_ty, MetaValue::FuncItem(handle)))
+            }
+            ReflectIntrinsic::FuncDecl => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Decl(DeclHandle {
+                        item: ItemKind::Func(handle.func),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::FuncEq => {
+                let [a_arg, b_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let a = MetaValue::FuncItem(self.expect_visible_func_item(
+                    a_arg,
+                    caller_scope,
+                    origin,
+                )?);
+                let b = MetaValue::FuncItem(self.expect_visible_func_item(
+                    b_arg,
+                    caller_scope,
+                    origin,
+                )?);
+                Ok(CtfeConstValue::bool(a.semantic_eq(self.db, &b)))
+            }
+            ReflectIntrinsic::FuncIsInstantiated => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                Ok(CtfeConstValue::bool(handle.is_instantiated))
+            }
+            ReflectIntrinsic::FuncSite => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::SourceSite(SourceSiteHandle {
+                        target: SourceSiteTarget::Decl(ItemKind::Func(handle.func)),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::FuncHasBody => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                Ok(CtfeConstValue::bool(handle.func.body(self.db).is_some()))
+            }
+            ReflectIntrinsic::BodyOf => {
+                if !self.config.profile.allows_bodies() {
+                    return Err(CtfeError::CapabilityDenied {
+                        origin,
+                        required: EvalProfile::Bodies,
+                    }
+                    .into());
+                }
+                Err(CtfeError::InvalidOperation {
+                    origin,
+                    message: "checked body reflection is not enabled in this phase".into(),
+                }
+                .into())
+            }
+            ReflectIntrinsic::FuncGenericParamCount => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let params = crate::analysis::ty::ty_lower::collect_source_generic_params(
+                    self.db,
+                    handle.func.into(),
+                )
+                .params(self.db);
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(params.len()),
+                ))
+            }
+            ReflectIntrinsic::FuncGenericParamKind => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let params = crate::analysis::ty::ty_lower::collect_source_generic_params(
+                    self.db,
+                    handle.func.into(),
+                )
+                .params(self.db);
+                let Some(&param_ty) = params.get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let variant = if matches!(param_ty.data(self.db), TyData::ConstTy(_)) {
+                    "Const"
+                } else {
+                    "Type"
+                };
+                self.make_core_enum_unit(
+                    owner_scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::GENERIC_PARAM_KIND_ENUM_SPEC,
+                    variant,
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            ReflectIntrinsic::FuncGenericParamName => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let params = crate::analysis::ty::ty_lower::collect_source_generic_params(
+                    self.db,
+                    handle.func.into(),
+                )
+                .params(self.db);
+                let Some(&param_ty) = params.get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let Some(param) = param_ty.as_generic_param(self.db) else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "generic parameter has no identifier name".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Ident(IdentHandle {
+                        text: param.name.data(self.db).to_string(),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::FuncGenericParamTy => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let params = crate::analysis::ty::ty_lower::collect_source_generic_params(
+                    self.db,
+                    handle.func.into(),
+                )
+                .params(self.db);
+                let Some(&param_ty) = params.get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                if matches!(param_ty.data(self.db), TyData::ConstTy(_)) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "generic parameter is a const parameter, not a type parameter"
+                            .into(),
+                    }
+                    .into());
+                }
+                Ok(CtfeConstValue::decl_formal_type_val(self.db, param_ty))
+            }
+            ReflectIntrinsic::FuncGenericParamConstTy => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let params = crate::analysis::ty::ty_lower::collect_source_generic_params(
+                    self.db,
+                    handle.func.into(),
+                )
+                .params(self.db);
+                let Some(&param_ty) = params.get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let TyData::ConstTy(const_ty) = param_ty.data(self.db) else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "generic parameter is a type parameter, not a const parameter"
+                            .into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::decl_formal_type_val(
+                    self.db,
+                    const_ty.ty(self.db),
+                ))
+            }
+            ReflectIntrinsic::FuncGenericArgCount => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(handle.source_arg_count),
+                ))
+            }
+            ReflectIntrinsic::FuncGenericArgKind => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                if index >= handle.source_arg_count {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                }
+                let variant = if matches!(handle.args[index].data(self.db), TyData::ConstTy(_)) {
+                    "Const"
+                } else {
+                    "Type"
+                };
+                self.make_core_enum_unit(
+                    owner_scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::GENERIC_PARAM_KIND_ENUM_SPEC,
+                    variant,
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            ReflectIntrinsic::FuncGenericTypeArg => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                if index >= handle.source_arg_count {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                }
+                let arg_ty = handle.args[index];
+                if matches!(arg_ty.data(self.db), TyData::ConstTy(_)) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "generic argument is a const argument, not a type argument".into(),
+                    }
+                    .into());
+                }
+                Ok(CtfeConstValue::reflected_type_val(self.db, arg_ty))
+            }
+            ReflectIntrinsic::FuncGenericConstArg => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                if index >= handle.source_arg_count {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                }
+                let TyData::ConstTy(const_ty) = handle.args[index].data(self.db) else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "generic argument is a type argument, not a const argument".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::ConstArg(crate::core::meta::ConstArgHandle {
+                        const_ty: *const_ty,
+                    }),
+                ))
+            }
+            ReflectIntrinsic::FuncReturnTy => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let ret_ty = self.inst_func_ty(&handle, handle.func.return_ty(self.db));
+                Ok(CtfeConstValue::type_val_for_decl_formal(
+                    self.db,
+                    ret_ty,
+                    !handle.is_instantiated,
+                ))
+            }
+            ReflectIntrinsic::FuncHasReceiver => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                Ok(CtfeConstValue::bool(handle.func.is_method(self.db)))
+            }
+            ReflectIntrinsic::FuncReceiverTy => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let Some(recv) = handle.func.receiver_ty(self.db) else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "function has no receiver parameter".into(),
+                    }
+                    .into());
+                };
+                let ty = self.inst_func_ty(&handle, *recv.skip_binder());
+                Ok(CtfeConstValue::type_val_for_decl_formal(
+                    self.db,
+                    ty,
+                    !handle.is_instantiated,
+                ))
+            }
+            ReflectIntrinsic::FuncParamCount => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(handle.func.params(self.db).count()),
+                ))
+            }
+            ReflectIntrinsic::FuncParamIsReceiver => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let Some(param) = handle.func.params(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::bool(param.is_self_param(self.db)))
+            }
+            ReflectIntrinsic::FuncParamHasName => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let Some(param) = handle.func.params(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::bool(param.name(self.db).is_some()))
+            }
+            ReflectIntrinsic::FuncParamName => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let Some(param) = handle.func.params(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let Some(name) = param.name(self.db) else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "parameter has no identifier name".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Ident(IdentHandle {
+                        text: name.data(self.db).to_string(),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::FuncParamHasLabel => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let Some(param) = handle.func.params(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::bool(param.label(self.db).is_some()))
+            }
+            ReflectIntrinsic::FuncParamLabel => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let Some(param) = handle.func.params(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let Some(label) = param.label(self.db) else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "parameter has no external label".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Ident(IdentHandle {
+                        text: label.data(self.db).to_string(),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::FuncParamIsLabelSuppressed => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let Some(param) = handle.func.params(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::bool(param.is_label_suppressed(self.db)))
+            }
+            ReflectIntrinsic::FuncParamIsSpread => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let Some(param) = handle.func.params(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::bool(
+                    param.hir(self.db).is_some_and(|p| p.is_spread()),
+                ))
+            }
+            ReflectIntrinsic::FuncParamMode => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let Some(param) = handle.func.params(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                self.make_param_mode_enum(owner_scope, result_ty, param, handle.mode, origin)
+                    .map_err(Into::into)
+            }
+            ReflectIntrinsic::FuncParamTy => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let Some(ty_binder) = handle.func.arg_ty(self.db, index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let ty = self.inst_func_ty(&handle, *ty_binder.skip_binder());
+                Ok(CtfeConstValue::type_val_for_decl_formal(
+                    self.db,
+                    ty,
+                    !handle.is_instantiated,
+                ))
+            }
+            ReflectIntrinsic::FuncParamSite => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                if index >= handle.func.params(self.db).count() {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                }
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::SourceSite(SourceSiteHandle {
+                        target: SourceSiteTarget::FuncParam(handle.func, index),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::FuncEffectiveParamsStatus => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let (status, _) = self.collect_effective_params(&handle);
+                self.make_core_enum_unit(
+                    owner_scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::EFFECTIVE_PARAMS_STATUS_ENUM_SPEC,
+                    status,
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            ReflectIntrinsic::FuncEffectiveParamCount => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let (status, params) = self.collect_effective_params(&handle);
+                if status != "Exact" {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "effective parameters are not concretely resolved".into(),
+                    }
+                    .into());
+                }
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(params.len()),
+                ))
+            }
+            ReflectIntrinsic::FuncEffectiveParamDeclaredIndex => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let (status, params) = self.collect_effective_params(&handle);
+                if status != "Exact" {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "effective parameters are not concretely resolved".into(),
+                    }
+                    .into());
+                }
+                let Some((decl_idx, _, _, _)) = params.get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(*decl_idx),
+                ))
+            }
+            ReflectIntrinsic::FuncEffectiveParamMode => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let (status, params) = self.collect_effective_params(&handle);
+                if status != "Exact" {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "effective parameters are not concretely resolved".into(),
+                    }
+                    .into());
+                }
+                let Some((_, mode_name, _, _)) = params.get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                self.make_core_enum_unit(
+                    owner_scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::PARAM_MODE_ENUM_SPEC,
+                    mode_name,
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            ReflectIntrinsic::FuncEffectiveParamTy => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let (status, params) = self.collect_effective_params(&handle);
+                if status != "Exact" {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "effective parameters are not concretely resolved".into(),
+                    }
+                    .into());
+                }
+                let Some((_, _, ty, _)) = params.get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::type_val_for_decl_formal(
+                    self.db,
+                    *ty,
+                    !handle.is_instantiated,
+                ))
+            }
+            ReflectIntrinsic::FuncEffectiveParamHasLabel => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let (status, params) = self.collect_effective_params(&handle);
+                if status != "Exact" {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "effective parameters are not concretely resolved".into(),
+                    }
+                    .into());
+                }
+                let Some((_, _, _, label)) = params.get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::bool(label.is_some()))
+            }
+            ReflectIntrinsic::FuncEffectiveParamLabel => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let (status, params) = self.collect_effective_params(&handle);
+                if status != "Exact" {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "effective parameters are not concretely resolved".into(),
+                    }
+                    .into());
+                }
+                let Some((_, _, _, label)) = params.get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let Some(label) = label else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "effective parameter has no external label".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Ident(IdentHandle {
+                        text: label.clone(),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::FuncDeclaredEffectCount => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let effects = handle.func.declared_effects(self.db).data(self.db);
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(effects.len()),
+                ))
+            }
+            ReflectIntrinsic::FuncDeclaredEffect => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let effects = self.func_declared_effect_handles(&handle);
+                let Some(eff) = effects.get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::EffectDecl(eff.clone()),
+                ))
+            }
+            ReflectIntrinsic::EffectDeclHasExplicitName => {
+                let [eff_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let eff = self.expect_visible_effect_decl(eff_arg, caller_scope, origin)?;
+                Ok(CtfeConstValue::bool(eff.has_explicit_name))
+            }
+            ReflectIntrinsic::EffectDeclName => {
+                let [eff_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let eff = self.expect_visible_effect_decl(eff_arg, caller_scope, origin)?;
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Ident(IdentHandle {
+                        text: eff.binding_name.clone(),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::EffectDeclKeyKind => {
+                let [eff_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let eff = self.expect_visible_effect_decl(eff_arg, caller_scope, origin)?;
+                self.make_core_enum_unit(
+                    owner_scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::EFFECT_KEY_KIND_ENUM_SPEC,
+                    Self::effect_key_kind_variant(&eff.key),
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            ReflectIntrinsic::EffectDeclKeyTy => {
+                let [eff_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let eff = self.expect_visible_effect_decl(eff_arg, caller_scope, origin)?;
+                let EffectKeyData::Type(ty) = eff.key else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "declared effect is not type-keyed".into(),
+                    }
+                    .into());
+                };
+                self.check_template_type_visible(ty, caller_scope, origin)?;
+                Ok(CtfeConstValue::type_val_for_decl_formal(
+                    self.db,
+                    ty,
+                    !eff.from_instantiated_func,
+                ))
+            }
+            ReflectIntrinsic::EffectDeclKeyTrait => {
+                let [eff_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let eff = self.expect_visible_effect_decl(eff_arg, caller_scope, origin)?;
+                let trait_def = match eff.key {
+                    EffectKeyData::Trait(inst) => inst.def(self.db),
+                    EffectKeyData::Row { trait_def, .. } => trait_def,
+                    _ => {
+                        return Err(CtfeError::InvalidOperation {
+                            origin,
+                            message: "declared effect is not trait- or row-keyed".into(),
+                        }
+                        .into());
+                    }
+                };
+                self.require_decl_visible(ItemKind::Trait(trait_def), caller_scope, origin)?;
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Decl(DeclHandle {
+                        item: ItemKind::Trait(trait_def),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::EffectDeclRowName => {
+                let [eff_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let eff = self.expect_visible_effect_decl(eff_arg, caller_scope, origin)?;
+                let EffectKeyData::Row {
+                    row_name: Some(name),
+                    ..
+                } = eff.key
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "declared effect is not a named row".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Ident(IdentHandle {
+                        text: name.data(self.db).to_string(),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::EffectDeclMutability => {
+                let [eff_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let eff = self.expect_visible_effect_decl(eff_arg, caller_scope, origin)?;
+                self.make_core_enum_unit(
+                    owner_scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::EFFECT_MUTABILITY_ENUM_SPEC,
+                    Self::effect_mutability_variant(eff.mutability),
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            ReflectIntrinsic::EffectDeclSite => {
+                let [eff_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let eff = self.expect_visible_effect_decl(eff_arg, caller_scope, origin)?;
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::SourceSite(eff.site.clone()),
+                ))
+            }
+            ReflectIntrinsic::FuncResolvedEffectsStatus => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let (status, _) = self.func_resolved_effect_handles(&handle, caller_scope);
+                self.make_core_enum_unit(
+                    owner_scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::EFFECT_STATUS_ENUM_SPEC,
+                    Self::effect_status_variant(status),
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            ReflectIntrinsic::FuncResolvedEffectCount => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let (_, reqs) = self.func_resolved_effect_handles(&handle, caller_scope);
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(reqs.len()),
+                ))
+            }
+            ReflectIntrinsic::FuncResolvedEffect => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let (_, reqs) = self.func_resolved_effect_handles(&handle, caller_scope);
+                let Some(req) = reqs.get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::EffectReq(req.clone()),
+                ))
+            }
+            ReflectIntrinsic::EffectReqStatus => {
+                let [req_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let req = self.expect_visible_effect_req(req_arg, caller_scope, origin)?;
+                self.make_core_enum_unit(
+                    owner_scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::EFFECT_STATUS_ENUM_SPEC,
+                    Self::effect_status_variant(req.status),
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            ReflectIntrinsic::EffectReqName => {
+                let [req_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let req = self.expect_visible_effect_req(req_arg, caller_scope, origin)?;
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Ident(IdentHandle {
+                        text: req.binding_name.clone(),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::EffectReqKeyKind => {
+                let [req_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let req = self.expect_visible_effect_req(req_arg, caller_scope, origin)?;
+                self.make_core_enum_unit(
+                    owner_scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::EFFECT_KEY_KIND_ENUM_SPEC,
+                    Self::effect_key_kind_variant(&req.key),
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            ReflectIntrinsic::EffectReqKeyTy => {
+                let [req_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let req = self.expect_visible_effect_req(req_arg, caller_scope, origin)?;
+                let EffectKeyData::Type(ty) = req.key else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "resolved effect is not type-keyed".into(),
+                    }
+                    .into());
+                };
+                self.check_template_type_visible(ty, caller_scope, origin)?;
+                Ok(CtfeConstValue::type_val_for_decl_formal(
+                    self.db,
+                    ty,
+                    !req.from_instantiated_func,
+                ))
+            }
+            ReflectIntrinsic::EffectReqKeyTrait => {
+                let [req_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let req = self.expect_visible_effect_req(req_arg, caller_scope, origin)?;
+                let trait_def = match req.key {
+                    EffectKeyData::Trait(inst) => inst.def(self.db),
+                    EffectKeyData::Row { trait_def, .. } => trait_def,
+                    _ => {
+                        return Err(CtfeError::InvalidOperation {
+                            origin,
+                            message: "resolved effect is not trait- or row-keyed".into(),
+                        }
+                        .into());
+                    }
+                };
+                self.require_decl_visible(ItemKind::Trait(trait_def), caller_scope, origin)?;
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Decl(DeclHandle {
+                        item: ItemKind::Trait(trait_def),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::EffectReqRowName => {
+                let [req_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let req = self.expect_visible_effect_req(req_arg, caller_scope, origin)?;
+                let EffectKeyData::Row {
+                    row_name: Some(name),
+                    ..
+                } = req.key
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "resolved effect is not a named row".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Ident(IdentHandle {
+                        text: name.data(self.db).to_string(),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::EffectReqMutability => {
+                let [req_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let req = self.expect_visible_effect_req(req_arg, caller_scope, origin)?;
+                self.make_core_enum_unit(
+                    owner_scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::EFFECT_MUTABILITY_ENUM_SPEC,
+                    Self::effect_mutability_variant(req.mutability),
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            ReflectIntrinsic::EffectReqIsFromRow => {
+                let [req_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let req = self.expect_visible_effect_req(req_arg, caller_scope, origin)?;
+                Ok(CtfeConstValue::bool(req.is_from_row))
+            }
+            ReflectIntrinsic::EffectReqDeclaredIndex => {
+                let [req_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let req = self.expect_visible_effect_req(req_arg, caller_scope, origin)?;
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(req.declared_index),
+                ))
+            }
+            ReflectIntrinsic::EffectReqSite => {
+                let [req_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let req = self.expect_visible_effect_req(req_arg, caller_scope, origin)?;
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::SourceSite(req.site.clone()),
+                ))
+            }
+            ReflectIntrinsic::FuncConstraintCount => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let preds =
+                    self.collect_decl_predicates(ItemKind::Func(handle.func), Some(&handle));
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(preds.len()),
+                ))
+            }
+            ReflectIntrinsic::FuncConstraint => {
+                let [fn_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_func_visible(handle.func, caller_scope, origin)?;
+                let preds =
+                    self.collect_decl_predicates(ItemKind::Func(handle.func), Some(&handle));
+                let Some(pred) = preds.get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::PredicateRef(pred.clone()),
+                ))
+            }
+            ReflectIntrinsic::DeclConstraintCount => {
+                let [decl_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                self.require_decl_visible(decl.item, caller_scope, origin)?;
+                let preds = self.collect_decl_predicates(decl.item, None);
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(preds.len()),
+                ))
+            }
+            ReflectIntrinsic::DeclConstraint => {
+                let [decl_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.require_decl_visible(decl.item, caller_scope, origin)?;
+                let preds = self.collect_decl_predicates(decl.item, None);
+                let Some(pred) = preds.get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::PredicateRef(pred.clone()),
+                ))
+            }
+            ReflectIntrinsic::PredicateKind => {
+                let [pred_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let pred = self.expect_visible_predicate_ref(pred_arg, caller_scope, origin)?;
+                let variant = match pred.kind {
+                    PredicateRefKind::TraitBound { .. } => "TraitBound",
+                    PredicateRefKind::KindBound { .. } => "KindBound",
+                    PredicateRefKind::Opaque { .. } => "Opaque",
+                };
+                self.make_core_enum_unit(
+                    owner_scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::PREDICATE_KIND_ENUM_SPEC,
+                    variant,
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            ReflectIntrinsic::PredicateSubject => {
+                let [pred_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let pred = self.expect_visible_predicate_ref(pred_arg, caller_scope, origin)?;
+                let subject = match &pred.kind {
+                    PredicateRefKind::TraitBound { inst, .. } => inst.self_ty(self.db),
+                    PredicateRefKind::KindBound { subject, .. } => *subject,
+                    PredicateRefKind::Opaque { subject: Some(s) } => *s,
+                    PredicateRefKind::Opaque { subject: None } => {
+                        return Err(CtfeError::InvalidOperation {
+                            origin,
+                            message: "opaque predicate has no subject type".into(),
+                        }
+                        .into());
+                    }
+                };
+                self.check_template_type_visible(subject, caller_scope, origin)?;
+                Ok(CtfeConstValue::type_val_for_decl_formal(
+                    self.db,
+                    subject,
+                    !pred.from_instantiated_func,
+                ))
+            }
+            ReflectIntrinsic::PredicateTrait => {
+                let [pred_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let pred = self.expect_visible_predicate_ref(pred_arg, caller_scope, origin)?;
+                let PredicateRefKind::TraitBound { inst, .. } = pred.kind else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "predicate is not a trait bound".into(),
+                    }
+                    .into());
+                };
+                self.require_decl_visible(
+                    ItemKind::Trait(inst.def(self.db)),
+                    caller_scope,
+                    origin,
+                )?;
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Decl(DeclHandle {
+                        item: ItemKind::Trait(inst.def(self.db)),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::PredicateTraitArgCount => {
+                let [pred_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let pred = self.expect_visible_predicate_ref(pred_arg, caller_scope, origin)?;
+                let PredicateRefKind::TraitBound { inst, .. } = pred.kind else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "predicate is not a trait bound".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(inst.args(self.db).len()),
+                ))
+            }
+            ReflectIntrinsic::PredicateTraitArgKind => {
+                let [pred_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let pred = self.expect_visible_predicate_ref(pred_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let PredicateRefKind::TraitBound { inst, .. } = pred.kind else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "predicate is not a trait bound".into(),
+                    }
+                    .into());
+                };
+                let Some(&arg_ty) = inst.args(self.db).get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let variant = if matches!(arg_ty.data(self.db), TyData::ConstTy(_)) {
+                    "Const"
+                } else {
+                    "Type"
+                };
+                self.make_core_enum_unit(
+                    owner_scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::GENERIC_PARAM_KIND_ENUM_SPEC,
+                    variant,
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            ReflectIntrinsic::PredicateTraitTypeArg => {
+                let [pred_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let pred = self.expect_visible_predicate_ref(pred_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let PredicateRefKind::TraitBound { inst, .. } = pred.kind else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "predicate is not a trait bound".into(),
+                    }
+                    .into());
+                };
+                let Some(&arg_ty) = inst.args(self.db).get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                if matches!(arg_ty.data(self.db), TyData::ConstTy(_)) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "trait argument is a const argument, not a type argument".into(),
+                    }
+                    .into());
+                }
+                self.check_template_type_visible(arg_ty, caller_scope, origin)?;
+                Ok(CtfeConstValue::type_val_for_decl_formal(
+                    self.db,
+                    arg_ty,
+                    !pred.from_instantiated_func,
+                ))
+            }
+            ReflectIntrinsic::PredicateTraitConstArg => {
+                let [pred_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let pred = self.expect_visible_predicate_ref(pred_arg, caller_scope, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let PredicateRefKind::TraitBound { inst, .. } = pred.kind else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "predicate is not a trait bound".into(),
+                    }
+                    .into());
+                };
+                let Some(&arg_ty) = inst.args(self.db).get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let TyData::ConstTy(const_ty) = arg_ty.data(self.db) else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "trait argument is a type argument, not a const argument".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::ConstArg(crate::core::meta::ConstArgHandle {
+                        const_ty: *const_ty,
+                    }),
+                ))
+            }
+            ReflectIntrinsic::PredicateMutability => {
+                let [pred_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let pred = self.expect_visible_predicate_ref(pred_arg, caller_scope, origin)?;
+                let PredicateRefKind::TraitBound { mutability, .. } = pred.kind else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "predicate is not a trait bound".into(),
+                    }
+                    .into());
+                };
+                self.make_core_enum_unit(
+                    owner_scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::EFFECT_MUTABILITY_ENUM_SPEC,
+                    Self::effect_mutability_variant(mutability),
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            ReflectIntrinsic::PredicateBoundKind => {
+                let [pred_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let pred = self.expect_visible_predicate_ref(pred_arg, caller_scope, origin)?;
+                let PredicateRefKind::KindBound { kind, .. } = &pred.kind else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "predicate is not a kind bound".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::KindView(KindViewHandle { kind: kind.clone() }),
+                ))
+            }
+            ReflectIntrinsic::PredicateSite => {
+                let [pred_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let pred = self.expect_visible_predicate_ref(pred_arg, caller_scope, origin)?;
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::SourceSite(pred.site.clone()),
+                ))
+            }
+            ReflectIntrinsic::TraitSelfParam => {
+                let [decl_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                Ok(CtfeConstValue::decl_formal_type_val(
+                    self.db,
+                    trait_def.self_param(self.db),
+                ))
+            }
+            ReflectIntrinsic::TraitSuperCount => {
+                let [decl_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(trait_def.super_trait_bounds(self.db).count()),
+                ))
+            }
+            ReflectIntrinsic::TraitSuper => {
+                let [decl_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                let Some(inst) = trait_def.super_trait_bounds(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let mutability = if inst.is_mut(self.db) {
+                    crate::core::meta::EffectMutabilityData::Mut
+                } else {
+                    crate::core::meta::EffectMutabilityData::Read
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::PredicateRef(PredicateRefHandle(std::sync::Arc::new(
+                        PredicateRefInner {
+                            kind: PredicateRefKind::TraitBound { inst, mutability },
+                            site: SourceSiteHandle {
+                                target: SourceSiteTarget::TraitSuper(trait_def, index),
+                            },
+                            owner: ItemKind::Trait(trait_def),
+                            from_instantiated_func: false,
+                            captured_args: Box::new([]),
+                            checked_evidence: None,
+                        },
+                    ))),
+                ))
+            }
+            ReflectIntrinsic::TraitMethodCount => {
+                let [decl_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(trait_def.methods(self.db).count()),
+                ))
+            }
+            ReflectIntrinsic::TraitMethod => {
+                let [decl_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                let Some(method) = trait_def.methods(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let handle = self.make_func_item_handle(method, &[], false, None);
+                Ok(CtfeConstValue::meta(result_ty, MetaValue::FuncItem(handle)))
+            }
+            ReflectIntrinsic::TraitMethodHasDefault => {
+                let [decl_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                let Some(method) = trait_def.methods(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::bool(method.body(self.db).is_some()))
+            }
+            ReflectIntrinsic::TraitAssocTypeCount => {
+                let [decl_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(trait_def.assoc_types(self.db).count()),
+                ))
+            }
+            ReflectIntrinsic::TraitAssocTypeName => {
+                let [decl_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                let Some(view) = trait_def.assoc_types(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let Some(name) = view.name(self.db) else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "associated type has no identifier name".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Ident(IdentHandle {
+                        text: name.data(self.db).to_string(),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::TraitAssocTypeKind => {
+                let [decl_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                let Some(view) = trait_def.assoc_types(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let kind = if view.is_shape(self.db) {
+                    Kind::Shape
+                } else {
+                    crate::analysis::ty::ty_lower::lower_kind_in_bounds_in_scope(
+                        self.db,
+                        trait_def.scope(),
+                        view.bounds_raw(self.db),
+                    )
+                    .unwrap_or(Kind::Star)
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::KindView(KindViewHandle { kind }),
+                ))
+            }
+            ReflectIntrinsic::TraitAssocTypeHasDefault => {
+                let [decl_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                let Some(view) = trait_def.assoc_types(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::bool(view.default_hir(self.db).is_some()))
+            }
+            ReflectIntrinsic::TraitAssocTypeDefault => {
+                let [decl_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                let Some(view) = trait_def.assoc_types(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let Some(ty) = view.default_ty(self.db) else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "associated type has no default".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::decl_formal_type_val(self.db, ty))
+            }
+            ReflectIntrinsic::TraitAssocTypeSite => {
+                let [decl_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                if index >= trait_def.assoc_types(self.db).count() {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                }
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::SourceSite(SourceSiteHandle {
+                        target: SourceSiteTarget::TraitAssocType(trait_def, index),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::TraitAssocConstCount => {
+                let [decl_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(trait_def.assoc_consts(self.db).count()),
+                ))
+            }
+            ReflectIntrinsic::TraitAssocConstName => {
+                let [decl_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                let Some(view) = trait_def.assoc_consts(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let Some(name) = view.name(self.db) else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "associated constant has no identifier name".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Ident(IdentHandle {
+                        text: name.data(self.db).to_string(),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::TraitAssocConstTy => {
+                let [decl_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                let Some(view) = trait_def.assoc_consts(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let Some(ty) = view.ty(self.db) else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "associated constant has no lowered type".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::decl_formal_type_val(self.db, ty))
+            }
+            ReflectIntrinsic::TraitAssocConstHasDefault => {
+                let [decl_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                let Some(view) = trait_def.assoc_consts(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::bool(view.has_default(self.db)))
+            }
+            ReflectIntrinsic::TraitAssocConstSite => {
+                let [decl_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                if index >= trait_def.assoc_consts(self.db).count() {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                }
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::SourceSite(SourceSiteHandle {
+                        target: SourceSiteTarget::TraitAssocConst(trait_def, index),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::TraitRowCount => {
+                let [decl_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(trait_def.rows(self.db).len()),
+                ))
+            }
+            ReflectIntrinsic::TraitRowName => {
+                let [decl_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let decl = self.expect_decl_handle(decl_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let trait_def = self.require_trait_decl(&decl, caller_scope, origin)?;
+                let Some(row) = trait_def.rows(self.db).get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                let Some(name) = row.name.to_opt() else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "effect row has no identifier name".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Ident(IdentHandle {
+                        text: name.data(self.db).to_string(),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::FuncHasTraitSelection => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let has = handle.trait_inst.is_some()
+                    || matches!(
+                        handle.func.scope().parent_item(self.db),
+                        Some(ItemKind::Trait(_))
+                    );
+                Ok(CtfeConstValue::bool(has))
+            }
+            ReflectIntrinsic::FuncTraitSelection => {
+                let [fn_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let handle = self.expect_visible_func_item(fn_arg, caller_scope, origin)?;
+                let (trait_def, trait_inst, is_assumed_decl) = if let Some(trait_inst) =
+                    handle.trait_inst
+                {
+                    (trait_inst.def(self.db), trait_inst, false)
+                } else if let Some(ItemKind::Trait(trait_def)) =
+                    handle.func.scope().parent_item(self.db)
+                {
+                    let base_args: Vec<TyId<'db>> = std::iter::once(trait_def.self_param(self.db))
+                        .chain(trait_def.original_params(self.db).iter().copied())
+                        .collect();
+                    let base_inst = crate::analysis::ty::trait_def::TraitInstId::new_simple(
+                        self.db, trait_def, base_args,
+                    );
+                    let trait_inst = if handle.is_instantiated {
+                        let trait_arg_len = base_inst.args(self.db).len();
+                        if handle.args.len() >= trait_arg_len {
+                            crate::analysis::ty::trait_def::TraitInstId::new_simple(
+                                self.db,
+                                trait_def,
+                                handle.args[..trait_arg_len].to_vec(),
+                            )
+                        } else {
+                            base_inst
+                        }
+                    } else {
+                        base_inst
+                    };
+                    (trait_def, trait_inst, !handle.is_instantiated)
+                } else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "function item has no checked trait selection".into(),
+                    }
+                    .into());
+                };
+                let handle = self.trait_selection_from_evidence(
+                    trait_def,
+                    trait_inst,
+                    handle.trait_evidence,
+                    is_assumed_decl,
+                    !handle.is_instantiated,
+                    caller_scope,
+                    origin,
+                );
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::TraitSelection(handle),
+                ))
+            }
+            ReflectIntrinsic::PredicateSelection => {
+                let [pred_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let pred = self.expect_visible_predicate_ref(pred_arg, caller_scope, origin)?;
+                let PredicateRefKind::TraitBound { inst, .. } = pred.kind else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "`predicate_selection` requires a trait-bound predicate".into(),
+                    }
+                    .into());
+                };
+                let handle = self.trait_selection_from_evidence(
+                    inst.def(self.db),
+                    inst,
+                    pred.checked_evidence,
+                    !pred.from_instantiated_func,
+                    !pred.from_instantiated_func,
+                    caller_scope,
+                    origin,
+                );
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::TraitSelection(handle),
+                ))
+            }
+            ReflectIntrinsic::TraitSelectionStatus => {
+                let [sel_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let sel = self.expect_trait_selection(sel_arg, origin)?;
+                let variant = if !self.trait_selection_visible(&sel, caller_scope, origin) {
+                    "Denied"
+                } else {
+                    match sel.status {
+                        TraitSelectionStatusData::Selected => "Selected",
+                        TraitSelectionStatusData::Assumed => "Assumed",
+                        TraitSelectionStatusData::Unavailable => "Unavailable",
+                        TraitSelectionStatusData::Pending => "Pending",
+                        TraitSelectionStatusData::Denied => "Denied",
+                    }
+                };
+                self.make_core_enum_unit(
+                    owner_scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::TRAIT_SELECTION_STATUS_ENUM_SPEC,
+                    variant,
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            ReflectIntrinsic::TraitSelectionTrait => {
+                let [sel_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let sel = self.expect_trait_selection(sel_arg, origin)?;
+                if !self.trait_selection_visible(&sel, caller_scope, origin) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "trait selection is not visible from caller scope".into(),
+                    }
+                    .into());
+                }
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    MetaValue::Decl(DeclHandle {
+                        item: ItemKind::Trait(sel.trait_def),
+                    }),
+                ))
+            }
+            ReflectIntrinsic::TraitSelectionSelfTy => {
+                let [sel_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let sel = self.expect_trait_selection(sel_arg, origin)?;
+                if !self.trait_selection_visible(&sel, caller_scope, origin) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "trait selection is not visible from caller scope".into(),
+                    }
+                    .into());
+                }
+                Ok(CtfeConstValue::type_val_for_decl_formal(
+                    self.db,
+                    sel.self_ty,
+                    sel.from_decl_formal,
+                ))
+            }
+            ReflectIntrinsic::TraitSelectionMethodOrigin => {
+                let [sel_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let sel = self.expect_trait_selection(sel_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let variant = if !self.trait_selection_visible(&sel, caller_scope, origin) {
+                    "Unavailable"
+                } else {
+                    let Some(trait_method) = sel.trait_def.methods(self.db).nth(index) else {
+                        return Err(CtfeError::OutOfBounds { origin }.into());
+                    };
+                    match sel.status {
+                        TraitSelectionStatusData::Assumed => "Assumed",
+                        TraitSelectionStatusData::Selected => {
+                            if let Some(resolved) = sel.resolved
+                                && let Some(name) = trait_method.name(self.db).to_opt()
+                            {
+                                if resolved.selected().method_at(self.db, name, None).is_some() {
+                                    "Override"
+                                } else if trait_method.body(self.db).is_some() {
+                                    "InheritedDefault"
+                                } else {
+                                    "Unavailable"
+                                }
+                            } else {
+                                "Unavailable"
+                            }
+                        }
+                        _ => "Unavailable",
+                    }
+                };
+                self.make_core_enum_unit(
+                    owner_scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::IMPL_MEMBER_ORIGIN_ENUM_SPEC,
+                    variant,
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            ReflectIntrinsic::TraitSelectionMethod => {
+                let [sel_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let sel = self.expect_trait_selection(sel_arg, origin)?;
+                if !self.trait_selection_visible(&sel, caller_scope, origin) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "trait selection is not visible from caller scope".into(),
+                    }
+                    .into());
+                }
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let Some(trait_method) = sel.trait_def.methods(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                if sel.status != TraitSelectionStatusData::Selected {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "trait selection does not have a selected method".into(),
+                    }
+                    .into());
+                }
+                let Some(resolved) = sel.resolved else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "trait selection has no resolved implementor".into(),
+                    }
+                    .into());
+                };
+                let Some(name) = trait_method.name(self.db).to_opt() else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "trait method has no identifier name".into(),
+                    }
+                    .into());
+                };
+                let handle = if let Some(impl_method) =
+                    resolved.selected().method_at(self.db, name, None)
+                {
+                    self.require_func_visible(impl_method, caller_scope, origin)?;
+                    let raw_args = resolved.impl_args(self.db);
+                    self.make_func_item_handle(impl_method, raw_args, true, None)
+                } else if trait_method.body(self.db).is_some() {
+                    self.require_func_visible(trait_method, caller_scope, origin)?;
+                    let raw_args = resolved.trait_inst().args(self.db);
+                    self.make_func_item_handle(trait_method, raw_args, true, None)
+                } else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "trait method has no selected implementation or default".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::meta(result_ty, MetaValue::FuncItem(handle)))
+            }
+            ReflectIntrinsic::TraitSelectionAssocTypeOrigin => {
+                let [sel_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let sel = self.expect_trait_selection(sel_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let variant = if !self.trait_selection_visible(&sel, caller_scope, origin) {
+                    "Unavailable"
+                } else {
+                    let Some(view) = sel.trait_def.assoc_types(self.db).nth(index) else {
+                        return Err(CtfeError::OutOfBounds { origin }.into());
+                    };
+                    match sel.status {
+                        TraitSelectionStatusData::Assumed => "Assumed",
+                        TraitSelectionStatusData::Selected => {
+                            if let Some(resolved) = sel.resolved
+                                && let Some(name) = view.name(self.db)
+                            {
+                                let has_override = match resolved.selected().origin(self.db) {
+                                    ImplementorOrigin::Hir(it) => it
+                                        .assoc_types(self.db)
+                                        .any(|t| t.name(self.db) == Some(name)),
+                                    _ => resolved.instantiated_assoc_ty(self.db, name).is_some(),
+                                };
+                                if has_override {
+                                    "Override"
+                                } else if view.default_hir(self.db).is_some() {
+                                    "InheritedDefault"
+                                } else {
+                                    "Unavailable"
+                                }
+                            } else {
+                                "Unavailable"
+                            }
+                        }
+                        _ => "Unavailable",
+                    }
+                };
+                self.make_core_enum_unit(
+                    owner_scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::IMPL_MEMBER_ORIGIN_ENUM_SPEC,
+                    variant,
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            ReflectIntrinsic::TraitSelectionAssocType => {
+                let [sel_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let sel = self.expect_trait_selection(sel_arg, origin)?;
+                if !self.trait_selection_visible(&sel, caller_scope, origin) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "trait selection is not visible from caller scope".into(),
+                    }
+                    .into());
+                }
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let Some(view) = sel.trait_def.assoc_types(self.db).nth(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                if sel.status != TraitSelectionStatusData::Selected {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "trait selection does not have a selected associated type".into(),
+                    }
+                    .into());
+                }
+                let Some(resolved) = sel.resolved else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "trait selection has no resolved implementor".into(),
+                    }
+                    .into());
+                };
+                let Some(name) = view.name(self.db) else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "associated type has no identifier name".into(),
+                    }
+                    .into());
+                };
+                let ty = if let Some(ty) = resolved.instantiated_assoc_ty(self.db, name) {
+                    ty
+                } else if let Some(default_ty) = view.default_ty(self.db) {
+                    crate::analysis::ty::binder::Binder::bind(
+                        crate::hir_def::GenericParamOwner::Trait(sel.trait_def),
+                        default_ty,
+                    )
+                    .instantiate(self.db, resolved.trait_inst().args(self.db))
+                } else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "associated type has no selected value or default".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::type_val_for_decl_formal(
+                    self.db,
+                    ty,
+                    sel.from_decl_formal,
+                ))
+            }
+            ReflectIntrinsic::TraitSelectionAssocConstOrigin => {
+                let [sel_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let sel = self.expect_trait_selection(sel_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let variant = if !self.trait_selection_visible(&sel, caller_scope, origin) {
+                    "Unavailable"
+                } else {
+                    let Some(view) = sel.trait_def.assoc_consts(self.db).nth(index) else {
+                        return Err(CtfeError::OutOfBounds { origin }.into());
+                    };
+                    match sel.status {
+                        TraitSelectionStatusData::Assumed => "Assumed",
+                        TraitSelectionStatusData::Selected => {
+                            if let Some(resolved) = sel.resolved
+                                && let Some(name) = view.name(self.db)
+                            {
+                                let has_override = match resolved.selected().origin(self.db) {
+                                    ImplementorOrigin::Hir(it) => it
+                                        .assoc_consts(self.db)
+                                        .any(|c| c.name(self.db) == Some(name)),
+                                    _ => false,
+                                };
+                                if has_override {
+                                    "Override"
+                                } else if view.has_default(self.db) {
+                                    "InheritedDefault"
+                                } else {
+                                    "Unavailable"
+                                }
+                            } else {
+                                "Unavailable"
+                            }
+                        }
+                        _ => "Unavailable",
+                    }
+                };
+                self.make_core_enum_unit(
+                    owner_scope,
+                    result_ty,
+                    &crate::analysis::ty::core_contract::IMPL_MEMBER_ORIGIN_ENUM_SPEC,
+                    variant,
+                    origin,
+                )
+                .map_err(Into::into)
+            }
+            _ => Err(CtfeError::NotConstEvaluable { origin }.into()),
         }
     }
 
@@ -9352,7 +12742,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 crate::analysis::ty::ty_lower::lower_type_alias(self.db, ta).params(self.db)
             }
             ItemKind::Func(f) => {
-                crate::analysis::ty::ty_lower::collect_generic_params(self.db, f.into())
+                crate::analysis::ty::ty_lower::collect_source_generic_params(self.db, f.into())
                     .explicit_params(self.db)
             }
             ItemKind::Trait(t) => {
@@ -9676,6 +13066,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         | MetaValue::KindView(_)
                         | MetaValue::ConstArg(_)
                         | MetaValue::AttrVal(_)
+                        | MetaValue::FuncItem(_)
+                        | MetaValue::PredicateRef(_)
+                        | MetaValue::EffectDecl(_)
+                        | MetaValue::EffectReq(_)
+                        | MetaValue::TraitSelection(_)
                         | MetaValue::Ident(_)
                         | MetaValue::SourceSite(_) => false,
                     };
@@ -9708,7 +13103,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 | CtfeConstKind::Bool(_)
                 | CtfeConstKind::Int { .. }
                 | CtfeConstKind::Bytes { .. }
-                | CtfeConstKind::Asset { .. } => {}
+                | CtfeConstKind::Asset { .. }
+                | CtfeConstKind::FuncItemEvidence { .. } => {}
             }
         }
         false
@@ -10085,10 +13481,22 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         field_ty: TyId<'db>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeConstValue<'db>> {
-        let field_ty = self.require_reflection_type(
+        self.validate_reflected_field_ty_with_formal(instance, owner_ty, field_ty, false, origin)
+    }
+
+    fn validate_reflected_field_ty_with_formal(
+        &mut self,
+        instance: SemanticInstance<'db>,
+        owner_ty: TyId<'db>,
+        field_ty: TyId<'db>,
+        allow_decl_formal: bool,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeConstValue<'db>> {
+        let field_ty = self.require_reflection_type_inner(
             ReflectionRequirement::FieldType { owner: owner_ty },
             instance,
             field_ty,
+            allow_decl_formal,
             origin,
         )?;
         if let Some(cause) =
@@ -10097,7 +13505,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             return Err(CtfeError::from_invalid_type(self.db, origin, cause).into());
         }
         Ok(CtfeConstValue {
-            kind: CtfeConstKind::Type(SemTypeValue::reflected(self.db, field_ty)),
+            kind: CtfeConstKind::Type(SemTypeValue::reflected_inheriting_formal(
+                self.db,
+                field_ty,
+                allow_decl_formal,
+            )),
         })
     }
 
@@ -10106,6 +13518,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         instance: SemanticInstance<'db>,
         ty: TyId<'db>,
         index: usize,
+        allow_decl_formal: bool,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeConstValue<'db>> {
         let caller_scope = self.reflection_caller_scope(instance);
@@ -10114,7 +13527,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             return Err(CtfeError::OutOfBounds { origin }.into());
         };
         let field_ty = self.struct_or_tuple_field_ty_at(ty, written_index, origin)?;
-        self.validate_reflected_field_ty(instance, ty, field_ty, origin)
+        self.validate_reflected_field_ty_with_formal(
+            instance,
+            ty,
+            field_ty,
+            allow_decl_formal,
+            origin,
+        )
     }
 
     fn eval_reflect_describe(
@@ -14952,5 +18371,93 @@ const K: TypeKind uses (Reflect) = kind_of(Wrapper<A0>)
         );
         let reflect_eval = TypeEvalId::new(&db, data, Kind::Star, EvalProfile::Reflect);
         assert_eq!(eval_type_eval(&db, reflect_eval, scope, assumptions), None);
+    }
+
+    #[test]
+    fn reflect_function_of_and_generic_arg_block_on_open_type_param() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "reflect_fn_open_param.fe".into(),
+            "fn id<T>(_ x: T) -> T { x }\nfn anchor<U>() -> bool { true }\n",
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let funcs = module.all_funcs(&db);
+        let id_fn = funcs[0];
+        let anchor_fn = funcs[1];
+        let owner = BodyOwner::Func(anchor_fn, None);
+        let instance = SemanticInstance::new(&db, identity_semantic_instance_key(&db, owner));
+        let origin = SemOrigin::Body(owner);
+        let u_param = crate::hir_def::CallableDef::Func(anchor_fn).params(&db)[0];
+        let u32_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::U32)));
+        let id_of_u = TyId::app(
+            &db,
+            TyId::new(
+                &db,
+                TyData::TyBase(TyBase::Func(crate::hir_def::CallableDef::Func(id_fn))),
+            ),
+            u_param,
+        );
+
+        let mut machine = CtfeMachine::new(
+            &db,
+            CtfeConfig {
+                profile: EvalProfile::Reflect,
+                ..CtfeConfig::default()
+            },
+        );
+        let fn_arg = CtfeConstValue {
+            kind: CtfeConstKind::FuncItemEvidence {
+                ty: id_of_u,
+                trait_inst: None,
+                trait_evidence: None,
+                bound_evidence: None,
+            },
+        };
+        assert!(matches!(
+            machine.eval_reflect_intrinsic(
+                ReflectIntrinsic::FunctionOf,
+                instance,
+                u32_ty,
+                &[fn_arg],
+                origin,
+            ),
+            Err(EvalStop::Blocked(info)) if info.demand == ConstDemandKind::Reflection
+        ));
+
+        // Even if a FuncItemHandle carries an ambient open param directly,
+        // `func_generic_type_arg` must NOT grant formal_decl provenance.
+        let handle = machine.make_func_item_handle(id_fn, &[u_param], true, None);
+        let handle_val =
+            CtfeConstValue::meta(u32_ty, crate::core::meta::MetaValue::FuncItem(handle));
+        let extracted = machine
+            .eval_reflect_intrinsic(
+                ReflectIntrinsic::FuncGenericTypeArg,
+                instance,
+                u32_ty,
+                &[
+                    handle_val,
+                    CtfeConstValue::int(&db, TyId::usize(&db), BigInt::from(0u8)),
+                ],
+                origin,
+            )
+            .expect("func_generic_type_arg should return reflected arg");
+        let ty_val = machine
+            .expect_type_val(&extracted, origin)
+            .expect("expected Type value");
+        assert!(
+            !ty_val.is_decl_formal(),
+            "instantiated generic argument must never receive declaration-formal provenance"
+        );
+        assert!(matches!(
+            machine.eval_reflect_intrinsic(
+                ReflectIntrinsic::TypeEq,
+                instance,
+                TyId::bool(&db),
+                &[extracted, CtfeConstValue::reflected_type_val(&db, u32_ty)],
+                origin,
+            ),
+            Err(EvalStop::Blocked(info)) if info.demand == ConstDemandKind::Reflection
+        ));
     }
 }

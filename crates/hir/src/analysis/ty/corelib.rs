@@ -440,6 +440,111 @@ pub(crate) enum ReflectIntrinsic {
     AttrValUsize,
     AttrValStrLen,
     AttrValStrByteAt,
+    FunctionOf,
+    DeclAsFunc,
+    FuncDecl,
+    FuncEq,
+    FuncIsInstantiated,
+    FuncSite,
+    FuncHasBody,
+    BodyOf,
+    FuncGenericParamCount,
+    FuncGenericParamKind,
+    FuncGenericParamName,
+    FuncGenericParamTy,
+    FuncGenericParamConstTy,
+    FuncGenericArgCount,
+    FuncGenericArgKind,
+    FuncGenericTypeArg,
+    FuncGenericConstArg,
+    FuncReturnTy,
+    FuncHasReceiver,
+    FuncReceiverTy,
+    FuncParamCount,
+    FuncParamIsReceiver,
+    FuncParamHasName,
+    FuncParamName,
+    FuncParamHasLabel,
+    FuncParamLabel,
+    FuncParamIsLabelSuppressed,
+    FuncParamIsSpread,
+    FuncParamMode,
+    FuncParamTy,
+    FuncParamSite,
+    FuncEffectiveParamsStatus,
+    FuncEffectiveParamCount,
+    FuncEffectiveParamDeclaredIndex,
+    FuncEffectiveParamMode,
+    FuncEffectiveParamTy,
+    FuncEffectiveParamHasLabel,
+    FuncEffectiveParamLabel,
+    FuncDeclaredEffectCount,
+    FuncDeclaredEffect,
+    EffectDeclHasExplicitName,
+    EffectDeclName,
+    EffectDeclKeyKind,
+    EffectDeclKeyTy,
+    EffectDeclKeyTrait,
+    EffectDeclRowName,
+    EffectDeclMutability,
+    EffectDeclSite,
+    FuncResolvedEffectsStatus,
+    FuncResolvedEffectCount,
+    FuncResolvedEffect,
+    EffectReqStatus,
+    EffectReqName,
+    EffectReqKeyKind,
+    EffectReqKeyTy,
+    EffectReqKeyTrait,
+    EffectReqRowName,
+    EffectReqMutability,
+    EffectReqIsFromRow,
+    EffectReqDeclaredIndex,
+    EffectReqSite,
+    FuncConstraintCount,
+    FuncConstraint,
+    DeclConstraintCount,
+    DeclConstraint,
+    PredicateKind,
+    PredicateSubject,
+    PredicateTrait,
+    PredicateTraitArgCount,
+    PredicateTraitArgKind,
+    PredicateTraitTypeArg,
+    PredicateTraitConstArg,
+    PredicateMutability,
+    PredicateBoundKind,
+    PredicateSite,
+    TraitSelfParam,
+    TraitSuperCount,
+    TraitSuper,
+    TraitMethodCount,
+    TraitMethod,
+    TraitMethodHasDefault,
+    TraitAssocTypeCount,
+    TraitAssocTypeName,
+    TraitAssocTypeKind,
+    TraitAssocTypeHasDefault,
+    TraitAssocTypeDefault,
+    TraitAssocTypeSite,
+    TraitAssocConstCount,
+    TraitAssocConstName,
+    TraitAssocConstTy,
+    TraitAssocConstHasDefault,
+    TraitAssocConstSite,
+    TraitRowCount,
+    TraitRowName,
+    FuncHasTraitSelection,
+    FuncTraitSelection,
+    PredicateSelection,
+    TraitSelectionStatus,
+    TraitSelectionTrait,
+    TraitSelectionSelfTy,
+    TraitSelectionMethodOrigin,
+    TraitSelectionMethod,
+    TraitSelectionAssocTypeOrigin,
+    TraitSelectionAssocType,
+    TraitSelectionAssocConstOrigin,
 }
 
 #[derive(Clone, Copy)]
@@ -929,6 +1034,510 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
     } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_val_str_byte_at") {
         Some(CtfeExternIntrinsic::Reflect(
             ReflectIntrinsic::AttrValStrByteAt,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_function_of") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FunctionOf))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_as_func") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::DeclAsFunc))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_decl") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FuncDecl))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_eq") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FuncEq))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_is_instantiated") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncIsInstantiated,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_site") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FuncSite))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_has_body") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FuncHasBody))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_body_of") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::BodyOf))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_func_generic_param_count",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncGenericParamCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_generic_param_kind") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncGenericParamKind,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_generic_param_name") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncGenericParamName,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_generic_param_ty") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncGenericParamTy,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_func_generic_param_const_ty",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncGenericParamConstTy,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_generic_arg_count") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncGenericArgCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_generic_arg_kind") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncGenericArgKind,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_generic_type_arg") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncGenericTypeArg,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_generic_const_arg") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncGenericConstArg,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_return_ty") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FuncReturnTy))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_has_receiver") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncHasReceiver,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_receiver_ty") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncReceiverTy,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_param_count") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncParamCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_param_is_receiver") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncParamIsReceiver,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_param_has_name") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncParamHasName,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_param_name") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncParamName,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_param_has_label") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncParamHasLabel,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_param_label") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncParamLabel,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_func_param_is_label_suppressed",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncParamIsLabelSuppressed,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_param_is_spread") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncParamIsSpread,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_param_mode") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncParamMode,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_param_ty") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FuncParamTy))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_param_site") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncParamSite,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_func_effective_params_status",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncEffectiveParamsStatus,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_func_effective_param_count",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncEffectiveParamCount,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_func_effective_param_declared_index",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncEffectiveParamDeclaredIndex,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_func_effective_param_mode",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncEffectiveParamMode,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_effective_param_ty") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncEffectiveParamTy,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_func_effective_param_has_label",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncEffectiveParamHasLabel,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_func_effective_param_label",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncEffectiveParamLabel,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_func_declared_effect_count",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncDeclaredEffectCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_declared_effect") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncDeclaredEffect,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_effect_decl_has_explicit_name",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::EffectDeclHasExplicitName,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_effect_decl_name") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::EffectDeclName,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_effect_decl_key_kind") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::EffectDeclKeyKind,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_effect_decl_key_ty") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::EffectDeclKeyTy,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_effect_decl_key_trait") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::EffectDeclKeyTrait,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_effect_decl_row_name") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::EffectDeclRowName,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_effect_decl_mutability") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::EffectDeclMutability,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_effect_decl_site") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::EffectDeclSite,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_func_resolved_effects_status",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncResolvedEffectsStatus,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_func_resolved_effect_count",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncResolvedEffectCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_resolved_effect") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncResolvedEffect,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_effect_req_status") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::EffectReqStatus,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_effect_req_name") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::EffectReqName,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_effect_req_key_kind") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::EffectReqKeyKind,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_effect_req_key_ty") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::EffectReqKeyTy,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_effect_req_key_trait") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::EffectReqKeyTrait,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_effect_req_row_name") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::EffectReqRowName,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_effect_req_mutability") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::EffectReqMutability,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_effect_req_is_from_row") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::EffectReqIsFromRow,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_effect_req_declared_index",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::EffectReqDeclaredIndex,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_effect_req_site") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::EffectReqSite,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_constraint_count") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncConstraintCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_constraint") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncConstraint,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_constraint_count") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::DeclConstraintCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_decl_constraint") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::DeclConstraint,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_predicate_kind") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::PredicateKind,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_predicate_subject") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::PredicateSubject,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_predicate_trait") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::PredicateTrait,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_predicate_trait_arg_count",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::PredicateTraitArgCount,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_predicate_trait_arg_kind",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::PredicateTraitArgKind,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_predicate_trait_type_arg",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::PredicateTraitTypeArg,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_predicate_trait_const_arg",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::PredicateTraitConstArg,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_predicate_mutability") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::PredicateMutability,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_predicate_bound_kind") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::PredicateBoundKind,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_predicate_site") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::PredicateSite,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_self_param") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitSelfParam,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_super_count") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitSuperCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_super") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::TraitSuper))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_method_count") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitMethodCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_method") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::TraitMethod))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_trait_method_has_default",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitMethodHasDefault,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_assoc_type_count") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitAssocTypeCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_assoc_type_name") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitAssocTypeName,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_assoc_type_kind") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitAssocTypeKind,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_trait_assoc_type_has_default",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitAssocTypeHasDefault,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_trait_assoc_type_default",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitAssocTypeDefault,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_assoc_type_site") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitAssocTypeSite,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_assoc_const_count") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitAssocConstCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_assoc_const_name") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitAssocConstName,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_assoc_const_ty") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitAssocConstTy,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_trait_assoc_const_has_default",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitAssocConstHasDefault,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_assoc_const_site") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitAssocConstSite,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_row_count") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitRowCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_row_name") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::TraitRowName))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_func_has_trait_selection",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncHasTraitSelection,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_func_trait_selection") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::FuncTraitSelection,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_predicate_selection") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::PredicateSelection,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_selection_status") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitSelectionStatus,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_selection_trait") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitSelectionTrait,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_selection_self_ty") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitSelectionSelfTy,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_trait_selection_method_origin",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitSelectionMethodOrigin,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_trait_selection_method") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitSelectionMethod,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_trait_selection_assoc_type_origin",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitSelectionAssocTypeOrigin,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_trait_selection_assoc_type",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitSelectionAssocType,
+        ))
+    } else if lib_func_matches(
+        db,
+        func,
+        "core::reflect::__reflect_trait_selection_assoc_const_origin",
+    ) {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::TraitSelectionAssocConstOrigin,
         ))
     } else if lib_func_matches(db, func, "core::meta::__meta_ident") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Ident))
