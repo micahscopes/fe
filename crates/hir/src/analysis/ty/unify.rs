@@ -34,9 +34,22 @@ pub(crate) type UnificationTable<'db> = UnificationTableBase<'db, InPlace<Infere
 pub(crate) type PersistentUnificationTable<'db> =
     UnificationTableBase<'db, ena::unify::Persistent<InferenceKey<'db>>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnifyEvent<'db> {
+    /// `key` was bound to a concrete/constructed type or narrowed in sort
+    /// (e.g. General -> Integral/String/Diverging, or String min_len/fallback update).
+    Bound(InferenceKey<'db>),
+    /// Two distinct equivalence classes were merged (`unify_var_var`).
+    Merged {
+        lhs: InferenceKey<'db>,
+        rhs: InferenceKey<'db>,
+    },
+}
+
 pub struct Snapshot<U: ena::unify::UnificationStore> {
     raw: ena::unify::Snapshot<U>,
     kind: (usize, usize),
+    event_mark: usize,
 }
 pub type UnificationResult = Result<(), UnificationError>;
 
@@ -114,6 +127,8 @@ where
     pub db: &'db dyn HirAnalysisDb,
     table: ena::unify::UnificationTable<U>,
     kind_unifier: super::ty_def::KindUnifier<'db>,
+    tracking_enabled: bool,
+    unify_events: Vec<UnifyEvent<'db>>,
 }
 
 impl<'db, U> UnificationTableBase<'db, U>
@@ -125,6 +140,35 @@ where
             db,
             table: ena::unify::UnificationTable::new(),
             kind_unifier: super::ty_def::KindUnifier::default(),
+            tracking_enabled: false,
+            unify_events: Vec::new(),
+        }
+    }
+
+    /// Enables or disables recording [`UnifyEvent`] entries into the
+    /// rollback-safe change journal. Disabled by default so bodies with no
+    /// deferred tasks pay zero journal overhead.
+    pub(crate) fn set_event_tracking(&mut self, enabled: bool) {
+        self.tracking_enabled = enabled;
+    }
+
+    pub(crate) fn drain_unify_events(&mut self) -> std::vec::Drain<'_, UnifyEvent<'db>> {
+        self.unify_events.drain(..)
+    }
+
+    pub(crate) fn representative(&mut self, key: InferenceKey<'db>) -> InferenceKey<'db> {
+        self.table.find(key)
+    }
+
+    fn record_bound(&mut self, key: InferenceKey<'db>) {
+        if self.tracking_enabled {
+            self.unify_events.push(UnifyEvent::Bound(key));
+        }
+    }
+
+    fn record_merged(&mut self, lhs: InferenceKey<'db>, rhs: InferenceKey<'db>) {
+        if self.tracking_enabled {
+            self.unify_events.push(UnifyEvent::Merged { lhs, rhs });
         }
     }
 
@@ -140,12 +184,14 @@ where
     pub fn rollback_to(&mut self, snapshot: Snapshot<U>) {
         self.table.rollback_to(snapshot.raw);
         self.kind_unifier.rollback_to(snapshot.kind);
+        self.unify_events.truncate(snapshot.event_mark);
     }
 
     pub fn snapshot(&mut self) -> Snapshot<U> {
         Snapshot {
             raw: self.table.snapshot(),
             kind: self.kind_unifier.snapshot(),
+            event_mark: self.unify_events.len(),
         }
     }
 
@@ -720,10 +766,15 @@ where
     /// Records that a value of type `!` coerced to `var`. That doesn't fix it,
     /// since `!` coerces to any type: it becomes `!` only if nothing else does.
     pub fn mark_diverging(&mut self, var: &TyVar<'db>) -> UnificationResult {
-        self.table.unify_var_value(
+        let root = self.table.find(var.key);
+        let res = self.table.unify_var_value(
             var.key,
             InferenceValue::Unbound(var.kind.clone(), TyVarSort::Diverging),
-        )
+        );
+        if res.is_ok() {
+            self.record_bound(root);
+        }
+        res
     }
 
     pub fn new_key(&mut self, kind: &Kind<'db>, sort: TyVarSort) -> InferenceKey<'db> {
@@ -763,7 +814,9 @@ where
             _ => panic!(),
         };
 
-        match (var1.sort, var2.sort) {
+        let root1 = self.table.find(var1.key);
+        let root2 = self.table.find(var2.key);
+        let res = match (var1.sort, var2.sort) {
             (sort1, sort2) if sort1 == sort2 => self.table.unify_var_var(var1.key, var2.key),
 
             (TyVarSort::General | TyVarSort::Diverging, _)
@@ -777,7 +830,11 @@ where
             }
 
             (_, _) => Err(UnificationError::TypeMismatch),
+        };
+        if res.is_ok() && root1 != root2 {
+            self.record_merged(root1, root2);
         }
+        res
     }
 
     /// Try to unify a type variable to a type.
@@ -791,9 +848,14 @@ where
         }
 
         if value.has_invalid(self.db) {
-            return self
+            let root = self.table.find(var.key);
+            let res = self
                 .table
                 .unify_var_value(var.key, InferenceValue::Bound(value));
+            if res.is_ok() {
+                self.record_bound(root);
+            }
+            return res;
         }
 
         let root_key = self.table.find(var.key);
@@ -813,7 +875,7 @@ where
             }
         };
 
-        match root_var.sort {
+        let res = match root_var.sort {
             TyVarSort::General | TyVarSort::Diverging => self
                 .table
                 .unify_var_value(root_var.key, InferenceValue::Bound(value)),
@@ -831,39 +893,33 @@ where
                 let (base, args) = value.decompose_ty_app(self.db);
 
                 if value.is_core_dyn_string(self.db) {
-                    return self
-                        .table
-                        .unify_var_value(root_var.key, InferenceValue::Bound(value));
-                }
-
-                if !base.is_string(self.db) || args.len() != 1 {
-                    return Err(UnificationError::TypeMismatch);
-                }
-
-                let TyData::ConstTy(const_ty) = args[0].data(self.db) else {
-                    return Ok(());
-                };
-
-                // No `String<N>` holds more bytes than an inline string.
-                if min_len > MAX_INLINE_STRING_BYTES {
-                    return Err(UnificationError::TypeMismatch);
-                }
-
-                // An inferred length, such as `N` of a generic `String<N>`
-                // parameter: it must hold the literal and defaults to its length.
-                if let ConstTyData::TyVar(len_var, _) = const_ty.data(self.db)
-                    && self.narrow_string_len(len_var.key, min_len)
-                {
-                    return self
-                        .table
-                        .unify_var_value(root_var.key, InferenceValue::Bound(value));
-                }
-
-                if self.literal_fits_len(*const_ty, min_len) {
                     self.table
                         .unify_var_value(root_var.key, InferenceValue::Bound(value))
-                } else {
+                } else if !base.is_string(self.db) || args.len() != 1 {
                     Err(UnificationError::TypeMismatch)
+                } else {
+                    let TyData::ConstTy(const_ty) = args[0].data(self.db) else {
+                        return Ok(());
+                    };
+
+                    // No `String<N>` holds more bytes than an inline string.
+                    if min_len > MAX_INLINE_STRING_BYTES {
+                        return Err(UnificationError::TypeMismatch);
+                    }
+
+                    // An inferred length, such as `N` of a generic `String<N>`
+                    // parameter: it must hold the literal and defaults to its length.
+                    if let ConstTyData::TyVar(len_var, _) = const_ty.data(self.db)
+                        && self.narrow_string_len(len_var.key, min_len)
+                    {
+                        self.table
+                            .unify_var_value(root_var.key, InferenceValue::Bound(value))
+                    } else if self.literal_fits_len(*const_ty, min_len) {
+                        self.table
+                            .unify_var_value(root_var.key, InferenceValue::Bound(value))
+                    } else {
+                        Err(UnificationError::TypeMismatch)
+                    }
                 }
             }
 
@@ -876,7 +932,11 @@ where
                 self.table
                     .unify_var_value(root_var.key, InferenceValue::Bound(value))
             }
+        };
+        if res.is_ok() {
+            self.record_bound(root_var.key);
         }
+        res
     }
 
     /// Whether a string literal of `min_len` bytes fits the length `len`. Any
@@ -909,12 +969,18 @@ where
             TyVarSort::StringLen { min_len: current } => current.max(min_len),
             TyVarSort::Integral | TyVarSort::String { .. } => return false,
         };
-        self.table
+        let root = self.table.find(key);
+        let ok = self
+            .table
             .unify_var_value(
                 key,
                 InferenceValue::Unbound(kind, TyVarSort::StringLen { min_len }),
             )
-            .is_ok()
+            .is_ok();
+        if ok {
+            self.record_bound(root);
+        }
+        ok
     }
 
     /// The sort of `key` if it is still unbound.

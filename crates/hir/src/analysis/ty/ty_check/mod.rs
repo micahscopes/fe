@@ -16,6 +16,7 @@ mod pat;
 mod path;
 mod projection;
 pub(crate) use projection::constructed_variant;
+mod scheduler;
 mod stmt;
 
 pub use self::contract::{
@@ -2172,6 +2173,7 @@ struct CandidateSelection<'db> {
     pending_dependency: Option<String>,
     common_ret_ty: Option<TyId<'db>>,
     common_arg_contexts: Vec<Option<env::EntailedArgContext<'db>>>,
+    pruned_indices: Vec<usize>,
 }
 
 pub(super) struct SavedLexicalSite<'db> {
@@ -4000,7 +4002,10 @@ impl<'db> TyChecker<'db> {
         }
     }
 
-    fn process_type_equality(&mut self, mut equality: env::TypeEquality<'db>) -> bool {
+    fn process_type_equality(
+        &mut self,
+        mut equality: env::TypeEquality<'db>,
+    ) -> Option<env::TypeEquality<'db>> {
         if self.final_pass {
             let mut prober = env::Prober::new(&mut self.table, self.env.scope());
             equality.actual = equality.actual.fold_with(self.db, &mut prober);
@@ -4028,13 +4033,31 @@ impl<'db> TyChecker<'db> {
             Err(UnificationError::PendingDependency) => {
                 self.env
                     .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
-                true
+                None
             }
-            Ok(()) => true,
-            Err(UnificationError::TypeMismatch) => !self.retain_or_report_mismatch(equality),
+            Ok(()) => None,
+            Err(UnificationError::TypeMismatch) => {
+                if !self.final_pass
+                    && (depends_on_type_inference(self.db, equality.actual)
+                        || depends_on_type_inference(self.db, equality.expected))
+                {
+                    Some(equality)
+                } else {
+                    if !equality.actual.has_invalid(self.db)
+                        && !equality.expected.has_invalid(self.db)
+                    {
+                        self.push_diag(BodyDiag::TypeMismatch {
+                            span: equality.span,
+                            expected: equality.expected,
+                            given: equality.actual,
+                        });
+                    }
+                    None
+                }
+            }
             Err(UnificationError::OccursCheckFailed) => {
                 self.push_diag(BodyDiag::InfiniteOccurrence(equality.span));
-                true
+                None
             }
         }
     }
@@ -4061,47 +4084,239 @@ impl<'db> TyChecker<'db> {
         false
     }
 
+    fn drain_unifier_wakeups(&mut self) {
+        let events: Vec<_> = self.table.drain_unify_events().collect();
+        for event in events {
+            match event {
+                crate::analysis::ty::unify::UnifyEvent::Bound(key) => {
+                    let rep = self.table.representative(key);
+                    self.env.scheduler.wake_bound(key, rep);
+                }
+                crate::analysis::ty::unify::UnifyEvent::Merged { lhs, rhs } => {
+                    let new_root = self.table.representative(lhs);
+                    self.env.scheduler.wake_merged(lhs, rhs, new_root);
+                }
+            }
+        }
+    }
+
+    fn prune_pending_candidates(pending: &mut env::PendingMethod<'db>, pruned_indices: &[usize]) {
+        for &idx in pruned_indices.iter().rev() {
+            pending.candidates.remove(idx);
+        }
+    }
+
+    fn collect_task_watches(
+        &mut self,
+        task: &scheduler::ScheduledTask<'db>,
+    ) -> (
+        smallvec1::SmallVec<[InferenceKey<'db>; 4]>,
+        smallvec1::SmallVec<[ExprId; 2]>,
+        Option<ExprId>,
+    ) {
+        let db = self.db;
+        let mut vars = smallvec1::SmallVec::new();
+        let mut exprs = smallvec1::SmallVec::new();
+        let closure_watch = None;
+
+        fn push_ty_keys<'db>(
+            db: &'db dyn HirAnalysisDb,
+            table: &mut UnificationTable<'db>,
+            vars: &mut smallvec1::SmallVec<[InferenceKey<'db>; 4]>,
+            ty: TyId<'db>,
+        ) {
+            let folded = ty.fold_with(db, table);
+            for key in inference_keys(db, &folded) {
+                let rep = table.representative(key);
+                if !vars.contains(&rep) {
+                    vars.push(rep);
+                }
+            }
+        }
+        fn push_inst_keys<'db>(
+            db: &'db dyn HirAnalysisDb,
+            table: &mut UnificationTable<'db>,
+            vars: &mut smallvec1::SmallVec<[InferenceKey<'db>; 4]>,
+            inst: TraitInstId<'db>,
+        ) {
+            let folded = inst.fold_with(db, table);
+            for key in inference_keys(db, &folded) {
+                let rep = table.representative(key);
+                if !vars.contains(&rep) {
+                    vars.push(rep);
+                }
+            }
+        }
+
+        match task {
+            scheduler::ScheduledTask::Obligation(obligation) => {
+                push_inst_keys(db, &mut self.table, &mut vars, obligation.goal);
+            }
+            scheduler::ScheduledTask::TypeEquality(equality) => {
+                push_ty_keys(db, &mut self.table, &mut vars, equality.actual);
+                push_ty_keys(db, &mut self.table, &mut vars, equality.expected);
+            }
+            scheduler::ScheduledTask::Negation(neg) => {
+                if let Some(prop) = self.env.typed_expr(neg.inner) {
+                    push_ty_keys(db, &mut self.table, &mut vars, prop.ty);
+                } else {
+                    exprs.push(neg.inner);
+                }
+            }
+            scheduler::ScheduledTask::Effects(eff) => match eff.target {
+                env::PendingEffectsTarget::Call(expr) => {
+                    exprs.push(expr);
+                    if let Some(callable) = self.env.callable_expr(expr).cloned() {
+                        for &arg in callable.generic_args() {
+                            push_ty_keys(db, &mut self.table, &mut vars, arg);
+                        }
+                        if let Some(inputs) = callable.checked_input_tys() {
+                            for &ty in inputs {
+                                push_ty_keys(db, &mut self.table, &mut vars, ty);
+                            }
+                        }
+                        for &ty in callable.variadic_arg_tys() {
+                            push_ty_keys(db, &mut self.table, &mut vars, ty);
+                        }
+                        if let Some(inst) = callable.trait_inst {
+                            push_inst_keys(db, &mut self.table, &mut vars, inst);
+                        }
+                        let ret = callable.ret_ty(db);
+                        push_ty_keys(db, &mut self.table, &mut vars, ret);
+                        for prov in callable.effect_providers() {
+                            push_ty_keys(db, &mut self.table, &mut vars, prov.provider.provider_ty);
+                            if let Some(target_ty) = prov.provider.semantics.target_ty {
+                                push_ty_keys(db, &mut self.table, &mut vars, target_ty);
+                            }
+                        }
+                    }
+                }
+                env::PendingEffectsTarget::Loop(stmt) => {
+                    if let Some(plan) = self.env.for_loop_plan(stmt).cloned() {
+                        for call in plan.calls {
+                            for &arg in call.callable.generic_args() {
+                                push_ty_keys(db, &mut self.table, &mut vars, arg);
+                            }
+                            if let Some(inputs) = call.callable.checked_input_tys() {
+                                for &ty in inputs {
+                                    push_ty_keys(db, &mut self.table, &mut vars, ty);
+                                }
+                            }
+                            for &ty in call.callable.variadic_arg_tys() {
+                                push_ty_keys(db, &mut self.table, &mut vars, ty);
+                            }
+                            if let Some(inst) = call.callable.trait_inst {
+                                push_inst_keys(db, &mut self.table, &mut vars, inst);
+                            }
+                            let ret = call.callable.ret_ty(db);
+                            push_ty_keys(db, &mut self.table, &mut vars, ret);
+                        }
+                    }
+                }
+            },
+            scheduler::ScheduledTask::Method(pending) => {
+                push_ty_keys(db, &mut self.table, &mut vars, pending.recv_ty);
+                if let Some(expr_prop) = self.env.typed_expr(pending.expr) {
+                    push_ty_keys(db, &mut self.table, &mut vars, expr_prop.ty);
+                }
+                if let Some(parts) =
+                    pending_call_parts(db, self.env.body(), &self.env, pending.expr)
+                {
+                    if let Some(recv_prop) = self.env.typed_expr(parts.0) {
+                        push_ty_keys(db, &mut self.table, &mut vars, recv_prop.ty);
+                    } else {
+                        exprs.push(parts.0);
+                    }
+                }
+                for cand in &pending.candidates {
+                    push_inst_keys(db, &mut self.table, &mut vars, cand.inst);
+                }
+                for slot in &pending.arg_slots {
+                    match *slot {
+                        env::ArgSlot::Checked { expr } => {
+                            if let Some(prop) = self.env.typed_expr(expr) {
+                                push_ty_keys(db, &mut self.table, &mut vars, prop.ty);
+                            } else {
+                                exprs.push(expr);
+                            }
+                        }
+                        env::ArgSlot::Unchecked { expr, .. } => {
+                            exprs.push(expr);
+                        }
+                    }
+                }
+            }
+        }
+        (vars, exprs, closure_watch)
+    }
+
     fn resolve_deferred(&mut self) {
         self.resolve_pending(None);
-        // A row that still waits sees a literal's fallback type only once
-        // nothing else resolves without it. Its effects can settle more.
+        // Stratum 4 (pending effects forcing): force remaining rows in
+        // deterministic TaskId order, then re-drain Stratum 1..3 until
+        // quiescent or no forced effect makes progress.
         loop {
             let effects = self.env.take_pending_effects();
             if effects.is_empty() {
                 break;
             }
+            let mut any_resolved = false;
+            let mut unresolved = Vec::new();
             for pending in effects {
-                self.resolve_pending_effects(pending, true);
+                if self.resolve_pending_effects(&pending, true) {
+                    any_resolved = true;
+                } else {
+                    unresolved.push(pending);
+                }
             }
+            self.drain_unifier_wakeups();
             self.resolve_pending(None);
+            if !any_resolved {
+                for pending in unresolved {
+                    self.env.register_pending_effects(pending);
+                }
+                break;
+            }
+            for pending in unresolved {
+                self.env.register_pending_effects(pending);
+            }
         }
         let db = self.db;
         let body = self.env.body();
         let scope = self.env.scope();
 
-        // Final trait solving can still bind types after literal fallback.
-        // Check retained equalities after those constraints have settled.
+        // Stratum 5: final trait solving, ambiguity/NotFound reporting, and
+        // retained equalities in deterministic TaskId (source) order.
         self.final_pass = true;
         let mut equalities = Vec::new();
         for task in self.env.take_deferred_tasks() {
             match task {
-                env::DeferredTask::TypeEquality(equality) => {
+                scheduler::ScheduledTask::TypeEquality(equality) => {
                     equalities.push(equality);
                 }
-                env::DeferredTask::Obligation(obligation) => {
+                scheduler::ScheduledTask::Obligation(obligation) => {
                     let _ = self.process_trait_obligation(obligation, true);
                 }
-                env::DeferredTask::Method(pending) => {
+                scheduler::ScheduledTask::Method(pending) => {
                     let Some(expr_prop) = self.env.typed_expr(pending.expr) else {
+                        if self.env.callable_expr(pending.expr).is_none() {
+                            self.env.reject_expr_for_lowering(pending.expr);
+                        }
                         continue;
                     };
                     let [expr_ty, recv_ty] = [expr_prop.ty, pending.recv_ty]
                         .map(|ty| ty.fold_with(db, &mut env::Prober::new(&mut self.table, scope)));
                     if expr_ty.has_invalid(db) {
+                        if self.env.callable_expr(pending.expr).is_none() {
+                            self.env.reject_expr_for_lowering(pending.expr);
+                        }
                         continue;
                     }
 
                     let Some(parts) = pending_call_parts(db, body, &self.env, pending.expr) else {
+                        if self.env.callable_expr(pending.expr).is_none() {
+                            self.env.reject_expr_for_lowering(pending.expr);
+                        }
                         continue;
                     };
 
@@ -4109,6 +4324,9 @@ impl<'db> TyChecker<'db> {
                         self.select_pending_candidates(&pending, recv_ty, expr_ty, parts, false);
                     if let Some(reason) = selection.pending_spread {
                         self.env.defer_for(reason);
+                        if self.env.callable_expr(pending.expr).is_none() {
+                            self.env.reject_expr_for_lowering(pending.expr);
+                        }
                         continue;
                     }
                     let mut all_viable = selection.viable;
@@ -4152,96 +4370,107 @@ impl<'db> TyChecker<'db> {
                         );
                         self.push_diag(diag);
                     }
+                    if self.env.callable_expr(pending.expr).is_none() {
+                        self.env.reject_expr_for_lowering(pending.expr);
+                    }
                 }
-                env::DeferredTask::Negation(pending) => {
+                scheduler::ScheduledTask::Negation(pending) => {
                     self.check_pending_negation(pending);
                 }
-                env::DeferredTask::Effects(pending) => {
-                    self.resolve_pending_effects(pending, true);
+                scheduler::ScheduledTask::Effects(pending) => {
+                    let _ = self.resolve_pending_effects(&pending, true);
                 }
             }
         }
         for equality in equalities {
-            self.process_type_equality(equality);
+            let _ = self.process_type_equality(equality);
         }
     }
 
-    /// Resolves deferred tasks until none progresses. A method call resolves
-    /// at its call site: see `CallSite`. With `closure`, whose body has just
-    /// been checked, only the calls in that body do, while its row can still
-    /// take what they need, and the pass ends once none of them waits.
-    ///
-    /// A method call sees a literal's fallback type (`"a"` as `String<1>`)
-    /// only once nothing resolves without it, and not with `closure`: the
-    /// enclosing body can still fix the type of a literal the closure uses.
+    /// Resolves deferred tasks using the watch-indexed stratified worklist:
+    /// - Stratum 1: pure monotonic propagation (`fallback = false`).
+    /// - Stratum 2: when `closure` is `Some(def)`, return after Stratum 1
+    ///   quiescence so the closure seals its effect row without fallback.
+    /// - Stratum 3: simultaneous bound-driven string literal settlement.
+    /// - Stratum 4: deterministic `TaskId`-ordered literal fallback.
     fn resolve_pending(&mut self, closure: Option<ClosureDef<'db>>) {
         let db = self.db;
         let body = self.env.body();
         let scope = self.env.scope();
 
-        // Fixed-point pass over deferred tasks.
+        self.table.set_event_tracking(true);
+        self.drain_unifier_wakeups();
+
         let mut fallback = false;
-        let mut progressed = true;
-        while closure.is_none_or(|def| self.env.has_pending_method_in(def)) {
-            if !progressed {
-                if fallback || closure.is_some() {
-                    break;
-                }
-                // A literal that only `DynString` satisfies the bounds of is
-                // that type before any literal takes its default.
-                if !self.settle_literals_by_bounds() {
-                    fallback = true;
-                }
+        loop {
+            if closure.is_some_and(|def| !self.env.has_pending_method_in(def)) {
+                return;
             }
-            progressed = false;
-            let tasks = self.env.take_deferred_tasks();
-            for task in tasks {
-                match task {
-                    env::DeferredTask::TypeEquality(equality) => {
-                        progressed |= self.process_type_equality(equality);
+            let popped = self.env.pop_ready_in(closure);
+            let Some((id, task)) = popped else {
+                // Stratum 1 quiescence reached for this scope.
+                if closure.is_some() {
+                    // Stratum 2 barrier: return to seal the closure's row.
+                    return;
+                }
+                if !fallback {
+                    // Stratum 3: simultaneous bound-driven string literal settlement.
+                    if self.settle_literals_by_bounds() {
+                        self.drain_unifier_wakeups();
+                        continue;
                     }
-                    env::DeferredTask::Obligation(obligation) => {
-                        match self.process_trait_obligation(obligation, false) {
-                            TraitObligationOutcome::Discharged => {}
-                            TraitObligationOutcome::Progressed => progressed = true,
-                            TraitObligationOutcome::Requeue(obligation) => {
-                                self.env.register_trait_obligation(obligation);
-                            }
+                    // Stratum 4: deterministic source-order fallback pass.
+                    fallback = true;
+                    self.env.scheduler.enqueue_all_parked();
+                    continue;
+                }
+                break;
+            };
+
+            let mut parked_task: Option<scheduler::ScheduledTask<'db>> = None;
+            let mut self_progressed = false;
+            match task {
+                scheduler::ScheduledTask::TypeEquality(equality) => {
+                    if let Some(retained) = self.process_type_equality(equality) {
+                        parked_task = Some(scheduler::ScheduledTask::TypeEquality(retained));
+                    }
+                }
+                scheduler::ScheduledTask::Obligation(obligation) => {
+                    match self.process_trait_obligation(obligation, false) {
+                        TraitObligationOutcome::Discharged => {}
+                        TraitObligationOutcome::Progressed => {}
+                        TraitObligationOutcome::Requeue(obligation) => {
+                            parked_task = Some(scheduler::ScheduledTask::Obligation(obligation));
                         }
                     }
-                    env::DeferredTask::Method(pending)
-                        if closure.is_some() && self.env.site_closure(pending.site) != closure =>
-                    {
-                        self.env.register_pending_method(pending);
-                    }
-                    env::DeferredTask::Method(mut pending) => {
-                        let Some(parts) = pending_call_parts(db, body, &self.env, pending.expr)
-                        else {
-                            continue;
-                        };
-
-                        let Some(expr_prop) = self.env.typed_expr(pending.expr) else {
-                            continue;
-                        };
-                        let [expr_ty, recv_ty] = [expr_prop.ty, pending.recv_ty].map(|ty| {
-                            if fallback {
-                                ty.fold_with(db, &mut env::Prober::new(&mut self.table, scope))
-                            } else {
-                                ty.fold_with(db, &mut self.table)
-                            }
-                        });
-                        if expr_ty.has_invalid(db) {
-                            self.env.register_pending_method(pending);
-                            continue;
+                }
+                scheduler::ScheduledTask::Method(mut pending) => {
+                    let Some(parts) = pending_call_parts(db, body, &self.env, pending.expr) else {
+                        self.drain_unifier_wakeups();
+                        continue;
+                    };
+                    let Some(expr_prop) = self.env.typed_expr(pending.expr) else {
+                        self.drain_unifier_wakeups();
+                        continue;
+                    };
+                    let [expr_ty, recv_ty] = [expr_prop.ty, pending.recv_ty].map(|ty| {
+                        if fallback {
+                            ty.fold_with(db, &mut env::Prober::new(&mut self.table, scope))
+                        } else {
+                            ty.fold_with(db, &mut self.table)
                         }
-
+                    });
+                    if expr_ty.has_invalid(db) {
+                        parked_task = Some(scheduler::ScheduledTask::Method(pending));
+                    } else {
                         let selection = self
                             .select_pending_candidates(&pending, recv_ty, expr_ty, parts, fallback);
-                        if selection.blocked {
-                            self.env.register_pending_method(pending);
-                            continue;
+                        if !fallback && !selection.pruned_indices.is_empty() {
+                            Self::prune_pending_candidates(&mut pending, &selection.pruned_indices);
                         }
-                        if let [candidate] = selection.viable.as_slice() {
+                        if selection.blocked {
+                            parked_task = Some(scheduler::ScheduledTask::Method(pending));
+                        } else if let [candidate] = selection.viable.as_slice() {
                             if self.env.callable_expr(pending.expr).is_none() {
                                 let saved = self.enter_lexical_site(pending.site);
                                 let mut arg_slots = std::mem::take(&mut pending.arg_slots);
@@ -4254,36 +4483,41 @@ impl<'db> TyChecker<'db> {
                                     parts,
                                 );
                                 self.leave_lexical_site(saved);
+                                self.env.wake_expr(pending.expr);
                             }
-
-                            progressed = true;
                         } else {
                             if let Some(ret_ty) = selection.common_ret_ty {
                                 let prev = expr_ty.fold_with(db, &mut self.table);
                                 if prev != ret_ty {
                                     self.equate_ty(expr_prop.ty, ret_ty, pending.span.clone());
-                                    progressed = true;
+                                    self_progressed = true;
                                 }
                             }
-                            progressed |=
+                            self_progressed |=
                                 self.commit_entailed_arg_contexts(&mut pending, &selection);
-                            self.env.register_pending_method(pending);
-                        }
-                    }
-                    env::DeferredTask::Effects(pending)
-                        if closure.is_some() && self.env.site_closure(pending.site) != closure =>
-                    {
-                        self.env.register_pending_effects(pending);
-                    }
-                    env::DeferredTask::Effects(pending) => {
-                        progressed |= self.resolve_pending_effects(pending, false);
-                    }
-                    env::DeferredTask::Negation(pending) => {
-                        if !self.check_pending_negation(pending) {
-                            self.env.register_pending_negation(pending);
+                            parked_task = Some(scheduler::ScheduledTask::Method(pending));
                         }
                     }
                 }
+                scheduler::ScheduledTask::Effects(pending) => {
+                    if !self.resolve_pending_effects(&pending, false) {
+                        parked_task = Some(scheduler::ScheduledTask::Effects(pending));
+                    }
+                }
+                scheduler::ScheduledTask::Negation(pending) => {
+                    if !self.check_pending_negation(pending) {
+                        parked_task = Some(scheduler::ScheduledTask::Negation(pending));
+                    }
+                }
+            }
+
+            self.drain_unifier_wakeups();
+
+            if let Some(task) = parked_task {
+                let (vars, exprs, closure_watch) = self.collect_task_watches(&task);
+                self.env
+                    .scheduler
+                    .park(id, task, vars, exprs, closure_watch, self_progressed);
             }
         }
     }
@@ -4308,7 +4542,8 @@ impl<'db> TyChecker<'db> {
         let mut soft = Vec::new();
         let mut strict_fits = Vec::new();
         let mut soft_fits = Vec::new();
-        for &candidate in &pending.candidates {
+        let mut pruned_indices = Vec::new();
+        for (idx, &candidate) in pending.candidates.iter().enumerate() {
             let fit = self.with_trial(|trial| {
                 trial.probe_method_candidate(pending, recv_ty, expr_ty, parts, candidate)
             });
@@ -4327,7 +4562,14 @@ impl<'db> TyChecker<'db> {
                         pending_dependency = fit.pending_dependency;
                     }
                 }
-                Viability::Incompatible => {}
+                Viability::Incompatible => {
+                    if !literal_defaults
+                        && fit.pending_dependency.is_none()
+                        && candidate.pending.is_none()
+                    {
+                        pruned_indices.push(idx);
+                    }
+                }
                 Viability::Viable => {
                     if pending_dependency.is_none() {
                         pending_dependency = fit.pending_dependency.clone();
@@ -4358,6 +4600,7 @@ impl<'db> TyChecker<'db> {
                 pending_dependency,
                 common_ret_ty: None,
                 common_arg_contexts: vec![None; pending.arg_slots.len()],
+                pruned_indices,
             };
         }
         let use_strict = !strict.is_empty();
@@ -4410,6 +4653,7 @@ impl<'db> TyChecker<'db> {
             pending_dependency,
             common_ret_ty,
             common_arg_contexts,
+            pruned_indices,
         }
     }
 
@@ -4448,6 +4692,7 @@ impl<'db> TyChecker<'db> {
             self.check_expr(expr, hint);
             self.leave_lexical_site(saved);
             *slot = env::ArgSlot::Checked { expr };
+            self.env.wake_expr(expr);
             progressed = true;
         }
         progressed
@@ -11678,5 +11923,492 @@ fn exercise() -> u256 {
         );
         // After rollback, `var` must still be free to unify with `bool_ty`.
         assert!(tc.table.unify(var, bool_ty).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod slice3_tests {
+    use camino::Utf8PathBuf;
+
+    use crate::{
+        analysis::{
+            initialize_analysis_pass,
+            semantic::{
+                SemanticAccessAnalysisPass, collect_blocked_semantic_bodies,
+                identity_semantic_instance_key,
+            },
+            ty::{
+                fold::TyFoldable,
+                ty_def::{Kind, PrimTy, TyBase, TyData, TyId, TyVarSort},
+                unify::UnifyEvent,
+            },
+        },
+        hir_def::ItemKind,
+        span::DynLazySpan,
+        test_db::{HirAnalysisTestDb, find_func, format_diagnostics},
+    };
+
+    use super::{
+        BodyOwner, SmirLoweringReadiness, TyChecker, env,
+        scheduler::{ScheduleOrder, ScheduledTask, with_schedule_order},
+    };
+
+    #[test]
+    fn unifier_change_journal_and_rollback() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(Utf8PathBuf::from("slice3_journal.fe"), "fn exercise() {}");
+        let (module, _) = db.top_mod(file);
+        let func = find_func(&db, module, "exercise");
+        let mut tc = TyChecker::new(&db, BodyOwner::Func(func, None)).expect("TyChecker");
+        let u256_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::U256)));
+        let bool_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Bool)));
+
+        // Disabled by default: zero events recorded.
+        let k_off = tc.table.new_key(&Kind::Star, TyVarSort::General);
+        let v_off = TyId::ty_var(&db, TyVarSort::General, Kind::Star, k_off);
+        tc.table.unify(v_off, u256_ty).expect("unify succeeds");
+        assert!(tc.table.drain_unify_events().next().is_none());
+
+        tc.table.set_event_tracking(true);
+
+        // 1. Committed unify_var_value emits Bound.
+        let k1 = tc.table.new_key(&Kind::Star, TyVarSort::General);
+        let v1 = TyId::ty_var(&db, TyVarSort::General, Kind::Star, k1);
+        tc.table.unify(v1, u256_ty).expect("bind k1");
+        let events: Vec<_> = tc.table.drain_unify_events().collect();
+        assert_eq!(events, vec![UnifyEvent::Bound(k1)]);
+
+        // 2. Committed unify_var_var emits Merged.
+        let k2 = tc.table.new_key(&Kind::Star, TyVarSort::General);
+        let k3 = tc.table.new_key(&Kind::Star, TyVarSort::General);
+        let v2 = TyId::ty_var(&db, TyVarSort::General, Kind::Star, k2);
+        let v3 = TyId::ty_var(&db, TyVarSort::General, Kind::Star, k3);
+        tc.table.unify(v2, v3).expect("merge k2 and k3");
+        let events: Vec<_> = tc.table.drain_unify_events().collect();
+        assert_eq!(events, vec![UnifyEvent::Merged { lhs: k2, rhs: k3 }]);
+
+        // 3. mark_diverging emits Bound.
+        let k4 = tc.table.new_key(&Kind::Star, TyVarSort::General);
+        let var4 = super::super::ty_def::TyVar {
+            key: k4,
+            kind: Kind::Star,
+            sort: TyVarSort::General,
+        };
+        tc.table.mark_diverging(&var4).expect("mark diverging");
+        let events: Vec<_> = tc.table.drain_unify_events().collect();
+        assert_eq!(events, vec![UnifyEvent::Bound(k4)]);
+
+        // 4. rollback_to / TrialContext emit ZERO events.
+        let k5 = tc.table.new_key(&Kind::Star, TyVarSort::General);
+        let v5 = TyId::ty_var(&db, TyVarSort::General, Kind::Star, k5);
+        let snap = tc.table.snapshot();
+        tc.table.unify(v5, u256_ty).expect("tentative bind");
+        tc.table.rollback_to(snap);
+        assert!(tc.table.drain_unify_events().next().is_none());
+
+        tc.with_trial(|trial| {
+            trial.table.unify(v5, bool_ty).expect("trial bind");
+            let _ = trial.table.unify(v5, u256_ty);
+        });
+        assert!(tc.table.drain_unify_events().next().is_none());
+        assert_eq!(v5.fold_with(&db, &mut tc.table), v5);
+    }
+
+    #[test]
+    fn var_var_merge_wakes_both_sides() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("slice3_merge_wake.fe"),
+            "fn exercise() {}",
+        );
+        let (module, _) = db.top_mod(file);
+        let func = find_func(&db, module, "exercise");
+        let mut tc = TyChecker::new(&db, BodyOwner::Func(func, None)).expect("TyChecker");
+        let u256_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::U256)));
+        tc.table.set_event_tracking(true);
+
+        let ka = tc.table.new_key(&Kind::Star, TyVarSort::General);
+        let kb = tc.table.new_key(&Kind::Star, TyVarSort::General);
+        let va = TyId::ty_var(&db, TyVarSort::General, Kind::Star, ka);
+        let vb = TyId::ty_var(&db, TyVarSort::General, Kind::Star, kb);
+        let span: DynLazySpan<'_> = func.span().into();
+
+        let t_a = tc
+            .env
+            .scheduler
+            .push(ScheduledTask::TypeEquality(env::TypeEquality {
+                actual: va,
+                expected: u256_ty,
+                span: span.clone(),
+            }));
+        let t_b = tc
+            .env
+            .scheduler
+            .push(ScheduledTask::TypeEquality(env::TypeEquality {
+                actual: vb,
+                expected: u256_ty,
+                span,
+            }));
+        // Pop both so they are parked solely on their respective watch keys.
+        let (id_a, task_a) = tc.env.scheduler.pop_ready(|_| true).expect("t_a");
+        let (id_b, task_b) = tc.env.scheduler.pop_ready(|_| true).expect("t_b");
+        assert_eq!((id_a, id_b), (t_a, t_b));
+        tc.env.scheduler.park(
+            id_a,
+            task_a,
+            smallvec1::smallvec![ka],
+            smallvec1::SmallVec::new(),
+            None,
+            false,
+        );
+        tc.env.scheduler.park(
+            id_b,
+            task_b,
+            smallvec1::smallvec![kb],
+            smallvec1::SmallVec::new(),
+            None,
+            false,
+        );
+        assert!(tc.env.scheduler.pop_ready(|_| true).is_none());
+
+        // Merging va and vb must splice watcher lists and wake BOTH tasks.
+        tc.table.unify(va, vb).expect("merge va and vb");
+        tc.drain_unifier_wakeups();
+        let rep = tc.table.representative(ka);
+        assert!(tc.env.scheduler.watched_vars_contain(rep, id_a));
+        assert!(tc.env.scheduler.watched_vars_contain(rep, id_b));
+
+        let (p1, task1) = tc.env.scheduler.pop_ready(|_| true).expect("first woken");
+        let (p2, task2) = tc.env.scheduler.pop_ready(|_| true).expect("second woken");
+        assert_ne!(p1, p2);
+        assert!(tc.env.scheduler.pop_ready(|_| true).is_none());
+
+        // Re-park both on their pre-merge sides? They now watch `rep`; binding
+        // the opposite side `vb` must wake both again.
+        tc.env.scheduler.park(
+            p1,
+            task1,
+            smallvec1::smallvec![rep],
+            smallvec1::SmallVec::new(),
+            None,
+            false,
+        );
+        tc.env.scheduler.park(
+            p2,
+            task2,
+            smallvec1::smallvec![rep],
+            smallvec1::SmallVec::new(),
+            None,
+            false,
+        );
+        tc.table.unify(vb, u256_ty).expect("bind vb");
+        tc.drain_unifier_wakeups();
+        let w1 = tc.env.scheduler.pop_ready(|_| true).expect("woken 1").0;
+        let w2 = tc.env.scheduler.pop_ready(|_| true).expect("woken 2").0;
+        assert_ne!(w1, w2);
+        assert!(tc.env.scheduler.pop_ready(|_| true).is_none());
+    }
+
+    #[test]
+    fn nested_constructor_resubscription() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("slice3_nested_watch.fe"),
+            "struct W<T> { v: T }\nfn exercise(_ w: W<u256>) {}",
+        );
+        let (module, _) = db.top_mod(file);
+        let func = find_func(&db, module, "exercise");
+        let mut tc = TyChecker::new(&db, BodyOwner::Func(func, None)).expect("TyChecker");
+        let u256_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::U256)));
+        let w_base = func.arg_tys(&db)[0]
+            .instantiate_identity()
+            .decompose_ty_app(&db)
+            .0;
+        tc.table.set_event_tracking(true);
+
+        let ka = tc.table.new_key(&Kind::Star, TyVarSort::General);
+        let kb = tc.table.new_key(&Kind::Star, TyVarSort::General);
+        let va = TyId::ty_var(&db, TyVarSort::General, Kind::Star, ka);
+        let vb = TyId::ty_var(&db, TyVarSort::General, Kind::Star, kb);
+        let w_b = TyId::app(&db, w_base, vb);
+        let w_u256 = TyId::app(&db, w_base, u256_ty);
+        let span: DynLazySpan<'_> = func.span().into();
+
+        let id = tc
+            .env
+            .scheduler
+            .push(ScheduledTask::TypeEquality(env::TypeEquality {
+                actual: va,
+                expected: w_u256,
+                span,
+            }));
+        let (popped, task) = tc.env.scheduler.pop_ready(|_| true).expect("pop task");
+        assert_eq!(popped, id);
+        let (vars, exprs, closure) = tc.collect_task_watches(&task);
+        assert_eq!(vars.as_slice(), &[ka]);
+        tc.env.scheduler.park(id, task, vars, exprs, closure, false);
+
+        // Binding `?A := W<?B>` wakes `id`; re-parking must re-subscribe to `?B`.
+        tc.table.unify(va, w_b).expect("bind va = W<vb>");
+        tc.drain_unifier_wakeups();
+        let (woken, task) = tc.env.scheduler.pop_ready(|_| true).expect("woken by va");
+        assert_eq!(woken, id);
+        let (vars, exprs, closure) = tc.collect_task_watches(&task);
+        assert!(
+            vars.contains(&kb),
+            "expected kb in resubscribed keys: {vars:?}"
+        );
+        assert!(!vars.contains(&ka), "stale ka should not remain: {vars:?}");
+        tc.env.scheduler.park(id, task, vars, exprs, closure, false);
+
+        // Binding `?B := u256` must wake `id` again.
+        tc.table.unify(vb, u256_ty).expect("bind vb = u256");
+        tc.drain_unifier_wakeups();
+        let (woken2, _) = tc.env.scheduler.pop_ready(|_| true).expect("woken by vb");
+        assert_eq!(woken2, id);
+        assert!(!tc.env.scheduler.has_task(id));
+    }
+
+    #[test]
+    fn cyclic_or_unconstrained_terminates_without_spinning() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("slice3_cyclic.fe"),
+            r#"
+struct W<T> { v: T }
+trait A { fn pick(self) -> u256 }
+trait B { fn pick(self) -> u256 }
+impl A for W<u256> { fn pick(self) -> u256 { 1 } }
+impl B for W<u256> { fn pick(self) -> u256 { 2 } }
+impl A for W<u8> { fn pick(self) -> u256 { 3 } }
+impl B for W<u8> { fn pick(self) -> u256 { 4 } }
+fn exercise() -> u256 {
+    let x = 5
+    let r = W { v: x }.pick()
+    r
+}
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let mut passes = initialize_analysis_pass();
+        passes.add_module_pass("SemanticAccess", Box::new(SemanticAccessAnalysisPass));
+        let diags = passes.run_on_module(&db, module);
+        let text = format_diagnostics(&db, &diags);
+        assert!(
+            text.contains("error[8-0026]") || text.contains("multiple"),
+            "expected ambiguity diagnostic on unconstrained call, got:\n{text}"
+        );
+        let func = find_func(&db, module, "exercise");
+        let key = identity_semantic_instance_key(&db, BodyOwner::Func(func, None));
+        let typed = key.typed_body(&db);
+        assert_eq!(
+            typed.smir_lowering_readiness(&db),
+            SmirLoweringReadiness::BlockedByInvalidProgram,
+            "unresolved ambiguous call must block lowering"
+        );
+        let blocked = collect_blocked_semantic_bodies(&db, module);
+        assert!(!blocked.is_empty(), "expected blocked semantic body");
+    }
+
+    #[test]
+    fn stratum1_confluence_under_four_schedules() {
+        let source = r#"
+use core::abi::DynString
+struct W<T> { v: T }
+struct Item { id: u256 }
+struct Cell { v: u256 }
+impl Cell {
+    fn get(mut? self) -> mut? u256 { mut? self.v }
+}
+
+trait TyMap { type Out }
+impl TyMap for u256 { type Out = bool }
+impl TyMap for u8 { type Out = u256 }
+
+trait Pick<T: TyMap> {
+    fn pick(self, _ x: T::Out) -> u256
+}
+impl<T: TyMap> Pick<T> for W<T> {
+    fn pick(self, _ x: T::Out) -> u256 { 10 }
+}
+
+trait Apply {
+    fn apply<F: Fn(Item) -> u256>(self, _ f: F) -> u256 uses F::E
+}
+impl Apply for W<u256> {
+    fn apply<F: Fn(Item) -> u256>(self, _ f: F) -> u256 uses F::E { f(Item { id: 1 }) }
+}
+impl Apply for W<u8> {
+    fn apply<F: Fn(Item) -> u256>(self, _ f: F) -> u256 uses F::E { f(Item { id: 2 }) }
+}
+
+trait StrTag { fn tag(self) -> u256 }
+impl<const N: usize> StrTag for String<N> { fn tag(self) -> u256 { 1 } }
+impl StrTag for DynString { fn tag(self) -> u256 { 2 } }
+fn take_dyn(_ s: DynString) {}
+
+fn exercise(_ c: mut Cell) -> u256 {
+    let x = 5
+    let y = 7
+    let b: bool = true
+    let a = W { v: x }.pick(b)
+    let r = W { v: y }.apply(|item| item.id)
+    let s = "hello"
+    let t = s.tag()
+    take_dyn(s)
+    let px: u256 = x
+    let z: u256 = y
+    let v = mut c.get()
+    v = a + r + t + z + px
+    v
+}
+"#;
+        let run_order = |order: ScheduleOrder| {
+            with_schedule_order(order, || {
+                use cranelift_entity::EntityRef;
+                let mut db = HirAnalysisTestDb::default();
+                let file = db.new_stand_alone(Utf8PathBuf::from("slice3_confluence.fe"), source);
+                let (module, _) = db.top_mod(file);
+                let func = find_func(&db, module, "exercise");
+                let mut passes = initialize_analysis_pass();
+                passes.add_module_pass("SemanticAccess", Box::new(SemanticAccessAnalysisPass));
+                let diags = passes.run_on_module(&db, module);
+                let mut diag_lines: Vec<String> = format_diagnostics(&db, &diags)
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+                diag_lines.sort();
+                let key = identity_semantic_instance_key(&db, BodyOwner::Func(func, None));
+                let typed = key.typed_body(&db);
+                let body = typed.body().expect("body");
+                let expr_tys: Vec<(usize, String)> = body
+                    .exprs(&db)
+                    .keys()
+                    .map(|e| {
+                        (
+                            e.index(),
+                            typed.expr_ty(&db, e).pretty_print(&db).to_owned(),
+                        )
+                    })
+                    .collect();
+                let callables: Vec<(usize, String)> = body
+                    .exprs(&db)
+                    .keys()
+                    .filter_map(|e| {
+                        let c = typed.callable_expr(e)?;
+                        Some((
+                            e.index(),
+                            format!(
+                                "{:?}|{:?}|{:?}",
+                                c.callable_def,
+                                c.trait_inst.map(|i| i.pretty_print(&db, false)),
+                                c.generic_args()
+                                    .iter()
+                                    .map(|ty| ty.pretty_print(&db))
+                                    .collect::<Vec<_>>()
+                            ),
+                        ))
+                    })
+                    .collect();
+                (diag_lines, expr_tys, callables)
+            })
+        };
+
+        let baseline = run_order(ScheduleOrder::Fifo);
+        assert!(
+            baseline.0.is_empty(),
+            "expected clean confluence fixture, got:\n{}",
+            baseline.0.join("\n")
+        );
+        for order in [
+            ScheduleOrder::Lifo,
+            ScheduleOrder::Reverse,
+            ScheduleOrder::Shuffle(42),
+        ] {
+            let result = run_order(order);
+            assert_eq!(result, baseline, "confluence mismatch under {order:?}");
+        }
+    }
+
+    #[test]
+    fn lexical_site_restores_block_scope_and_nested_resumed_closure() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("slice3_site_restore.fe"),
+            r#"
+mod inner {
+    pub struct Helper {}
+    impl Helper {
+        pub fn val() -> u256 { 42 }
+    }
+}
+struct W<T> { v: T }
+struct Item { id: u256 }
+trait Apply {
+    fn apply<F: Fn(Item) -> u256>(self, _ f: F) -> u256 uses F::E
+}
+impl Apply for W<u256> {
+    fn apply<F: Fn(Item) -> u256>(self, _ f: F) -> u256 uses F::E { f(Item { id: 1 }) }
+}
+impl Apply for W<u8> {
+    fn apply<F: Fn(Item) -> u256>(self, _ f: F) -> u256 uses F::E { f(Item { id: 2 }) }
+}
+fn exercise() -> u256 {
+    let x = 5
+    let z = 9
+    let outer = || {
+        W { v: x }.apply(|item| {
+            let item_id = item.id
+            let local = {
+                use inner::Helper
+                W { v: z }.apply(|nested| nested.id + Helper::val() + item_id)
+            }
+            local
+        })
+    }
+    let px: u256 = x
+    let pz: u256 = z
+    outer() + px + pz
+}
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        let mut passes = initialize_analysis_pass();
+        passes.add_module_pass("SemanticAccess", Box::new(SemanticAccessAnalysisPass));
+        let diags = passes.run_on_module(&db, module);
+        let text = format_diagnostics(&db, &diags);
+        let blocked = collect_blocked_semantic_bodies(&db, module);
+        assert!(
+            !text.contains("error[") && blocked.is_empty(),
+            "unexpected diagnostics or blocked bodies (blocked={}):\n{text}",
+            blocked.len()
+        );
+        // Directly verify `enter_lexical_site_env` / `leave_lexical_site_env`
+        // restores an explicit differing `site.scope` cleanly.
+        let mut db2 = HirAnalysisTestDb::default();
+        let direct_file = db2.new_stand_alone(
+            Utf8PathBuf::from("slice3_scope_direct.fe"),
+            "mod m {}\nfn exercise() {}",
+        );
+        let (direct_mod, _) = db2.top_mod(direct_file);
+        let func = find_func(&db2, direct_mod, "exercise");
+        let mut tc = TyChecker::new(&db2, BodyOwner::Func(func, None)).expect("TyChecker");
+        let orig_scope = tc.env.scope();
+        let mod_scope = crate::hir_def::scope_graph::ScopeId::from_item(ItemKind::Mod(
+            *direct_mod
+                .all_items(&db2)
+                .iter()
+                .find_map(|item| match item {
+                    ItemKind::Mod(m) => Some(m),
+                    _ => None,
+                })
+                .expect("mod m"),
+        ));
+        let site = tc.capture_lexical_site(None);
+        tc.env.set_lexical_site_scope_for_test(site, mod_scope);
+        let saved = tc.enter_lexical_site(site);
+        assert_eq!(tc.env.scope(), mod_scope);
+        tc.leave_lexical_site(saved);
+        assert_eq!(tc.env.scope(), orig_scope);
     }
 }

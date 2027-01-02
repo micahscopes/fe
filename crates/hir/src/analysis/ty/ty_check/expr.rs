@@ -933,6 +933,7 @@ impl<'db> TyChecker<'db> {
         // its effects.
         self.resolve_pending(Some(def));
         let (info, effects) = self.env.leave_closure(expr);
+        self.env.wake_closure(expr);
 
         // Preserve any delayed captures discovered during pre-scan or
         // `resolve_pending(Some(def))` identically on `ClosureTy` and
@@ -3162,6 +3163,9 @@ impl<'db> TyChecker<'db> {
             // Publish a rigid common return type or unanimous contextual hint
             // ONLY when no rival is undecided, pending a spread, or externally
             // blocked.
+            if !selection.pruned_indices.is_empty() {
+                Self::prune_pending_candidates(&mut pending, &selection.pruned_indices);
+            }
             if !selection.blocked {
                 if let Some(ret_ty) = selection.common_ret_ty {
                     self.equate_ty(typed.ty, ret_ty, pending.span.clone());
@@ -3170,6 +3174,9 @@ impl<'db> TyChecker<'db> {
                     let recv_ty = receiver_ty.fold_with(self.db, &mut self.table);
                     selection =
                         self.select_pending_candidates(&pending, recv_ty, typed.ty, parts, false);
+                    if !selection.pruned_indices.is_empty() {
+                        Self::prune_pending_candidates(&mut pending, &selection.pruned_indices);
+                    }
                     if !selection.blocked
                         && let [candidate] = selection.viable.as_slice()
                     {
@@ -3411,7 +3418,11 @@ impl<'db> TyChecker<'db> {
     /// still wait, registers it again and returns false, unless `force`, which
     /// binds each open literal in them to its fallback type: their effects
     /// depend on that type, so it can't change afterwards.
-    pub(super) fn resolve_pending_effects(&mut self, pending: PendingEffects, force: bool) -> bool {
+    pub(super) fn resolve_pending_effects(
+        &mut self,
+        pending: &PendingEffects,
+        force: bool,
+    ) -> bool {
         let callables: Vec<_> = match pending.target {
             PendingEffectsTarget::Call(expr) => {
                 self.env.callable_expr(expr).into_iter().cloned().collect()
@@ -3429,7 +3440,6 @@ impl<'db> TyChecker<'db> {
             .flat_map(|callable| self.rows_awaiting_inference(callable))
             .collect();
         if !force && !waiting.is_empty() {
-            self.env.register_pending_effects(pending);
             return false;
         }
         let scope = self.env.scope();
@@ -3479,11 +3489,7 @@ impl<'db> TyChecker<'db> {
             }
         }
         self.leave_lexical_site(saved);
-        if !resolved {
-            self.env.register_pending_effects(pending);
-            return false;
-        }
-        true
+        resolved
     }
 
     /// Resolves the effects `callable` requires where it is called. A missing

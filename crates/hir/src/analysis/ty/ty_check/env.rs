@@ -159,7 +159,7 @@ pub(crate) struct TyCheckEnv<'db> {
     closure_infos: SecondaryMap<ExprId, Option<ClosureInfo<'db>>>,
     resolved_field_index: SecondaryMap<ExprId, Option<u16>>,
 
-    deferred: Vec<DeferredTask<'db>>,
+    pub(super) scheduler: super::scheduler::WorklistScheduler<'db>,
 
     effect_env: keyed_effect_env::EffectEnv<'db>,
     effect_bounds: ThinVec<TraitInstId<'db>>,
@@ -171,6 +171,7 @@ pub(crate) struct TyCheckEnv<'db> {
     var_env: Vec<BlockEnv<'db>>,
     var_nodes: Vec<VarNode<'db>>,
     current_var_node: VarNodeId,
+    scope_override: Option<(VarNodeId, ScopeId<'db>)>,
     effect_frame_nodes: Vec<keyed_effect_env::EffectFrameNode<'db>>,
     lexical_sites: Vec<LexicalSite<'db>>,
     /// The index of the block each binding is registered in, which tells
@@ -368,7 +369,7 @@ impl<'db> TyCheckEnv<'db> {
             record_init_lowering: SecondaryMap::new(),
             closure_infos: SecondaryMap::new(),
             resolved_field_index: SecondaryMap::new(),
-            deferred: Vec::new(),
+            scheduler: super::scheduler::WorklistScheduler::new(),
             effect_env: keyed_effect_env::EffectEnv::new(),
             effect_bounds: ThinVec::new(),
             base_assumptions,
@@ -383,6 +384,7 @@ impl<'db> TyCheckEnv<'db> {
                 binding: None,
             }],
             current_var_node: VarNodeId(0),
+            scope_override: None,
             effect_frame_nodes: Vec::new(),
             lexical_sites: Vec::new(),
             binding_block_idx: FxHashMap::default(),
@@ -1471,10 +1473,10 @@ impl<'db> TyCheckEnv<'db> {
 
     fn prescan_unchecked_arg_captures(&mut self, def: ClosureDef<'db>) {
         let unchecked: Vec<(ExprId, VarNodeId)> = self
-            .deferred
-            .iter()
+            .scheduler
+            .iter_tasks()
             .filter_map(|task| match task {
-                DeferredTask::Method(pending) => Some(pending),
+                super::scheduler::ScheduledTask::Method(pending) => Some(pending),
                 _ => None,
             })
             .flat_map(|pending| pending.arg_slots.iter())
@@ -1892,17 +1894,31 @@ impl<'db> TyCheckEnv<'db> {
         &self.lexical_sites[site.0 as usize]
     }
 
+    #[cfg(test)]
+    pub(super) fn set_lexical_site_scope_for_test(&mut self, site: SiteId, scope: ScopeId<'db>) {
+        self.lexical_sites[site.0 as usize].scope = scope;
+    }
+
     pub(super) fn site_closure(&self, site: SiteId) -> Option<ClosureDef<'db>> {
         self.lexical_site(site).closure_region.closure()
     }
 
+    pub(super) fn replace_scope(
+        &mut self,
+        scope: ScopeId<'db>,
+    ) -> Option<(VarNodeId, ScopeId<'db>)> {
+        self.scope_override.replace((self.current_var_node, scope))
+    }
+
     /// Resumes the immutable lexical authority captured in `site`: restores
-    /// variable lookup node, `with` frame chain, closure region (`Arguments`
-    /// when the closure has already closed so its sealed row cannot widen),
-    /// and pushes `site.enclosing_expr` onto `expr_stack`.
+    /// variable lookup node, `site.scope`, `with` frame chain, closure region
+    /// (`Arguments` when the closure has already closed so its sealed row
+    /// cannot widen), nested `resumed_region`, and pushes `site.enclosing_expr`
+    /// onto `expr_stack`.
     pub(super) fn enter_lexical_site_env(&mut self, site_id: SiteId) -> SavedLexicalEnv<'db> {
         let site = self.lexical_sites[site_id.0 as usize].clone();
         let prev_var_node = std::mem::replace(&mut self.current_var_node, site.var_node);
+        let prev_scope_override = self.replace_scope(site.scope);
         let prev_expr_stack_len = self.expr_stack.len();
         let prev_resumed = self.resumed_region.take();
         let prev_loop_stack = std::mem::take(&mut self.loop_stack);
@@ -1910,12 +1926,14 @@ impl<'db> TyCheckEnv<'db> {
             self.loop_stack.push(loop_target);
         }
         let mut swapped_closure_env = None;
+        let mut saved_prev_resumed = None;
         let mut saved_with_frames = None;
         if let Some(def) = site.closure_region.closure()
             && self
                 .closure_stack
                 .last()
                 .is_none_or(|active| active.def != def)
+            && !matches!(&prev_resumed, Some((CallRegion::Arguments(active), _)) if *active == def)
         {
             let env = self
                 .closure_envs
@@ -1923,6 +1941,7 @@ impl<'db> TyCheckEnv<'db> {
                 .expect("a checked closure keeps its effect environment");
             let enclosing = std::mem::replace(&mut self.effect_env, env);
             self.resumed_region = Some((CallRegion::Arguments(def), enclosing));
+            saved_prev_resumed = prev_resumed;
             swapped_closure_env = Some(def);
         } else if let Some((region, enclosing)) = prev_resumed {
             self.resumed_region = Some((region, enclosing));
@@ -1950,8 +1969,10 @@ impl<'db> TyCheckEnv<'db> {
         }
         SavedLexicalEnv {
             prev_var_node,
+            prev_scope_override,
             prev_expr_stack_len,
             swapped_closure_env,
+            prev_resumed: saved_prev_resumed,
             prev_loop_stack,
             reopened_frames,
             saved_with_frames,
@@ -1973,7 +1994,9 @@ impl<'db> TyCheckEnv<'db> {
         {
             let env = std::mem::replace(&mut self.effect_env, enclosing);
             self.closure_envs.insert(def.expr, env);
+            self.resumed_region = saved.prev_resumed;
         }
+        self.scope_override = saved.prev_scope_override;
         self.current_var_node = saved.prev_var_node;
     }
 
@@ -2282,58 +2305,78 @@ impl<'db> TyCheckEnv<'db> {
         self.pending_vars.clear();
     }
 
-    pub(super) fn register_trait_obligation(&mut self, obligation: TraitObligation<'db>) {
-        self.deferred.push(DeferredTask::Obligation(obligation))
+    pub(super) fn register_trait_obligation(
+        &mut self,
+        obligation: TraitObligation<'db>,
+    ) -> super::scheduler::TaskId {
+        self.scheduler
+            .push(super::scheduler::ScheduledTask::Obligation(obligation))
     }
 
     pub(super) fn deferred_len(&self) -> usize {
-        self.deferred.len()
+        self.scheduler.checkpoint_len()
     }
 
     pub(super) fn truncate_deferred_tasks(&mut self, len: usize) {
-        self.deferred.truncate(len);
+        self.scheduler.rollback_to_len(len);
     }
 
-    pub(super) fn register_pending_method(&mut self, pending: PendingMethod<'db>) {
-        self.deferred.push(DeferredTask::Method(pending))
+    pub(super) fn register_pending_method(
+        &mut self,
+        pending: PendingMethod<'db>,
+    ) -> super::scheduler::TaskId {
+        self.scheduler
+            .push(super::scheduler::ScheduledTask::Method(pending))
     }
 
     /// The goals of the trait obligations that still wait.
     pub(super) fn pending_obligation_goals(&self) -> Vec<TraitInstId<'db>> {
-        self.deferred
-            .iter()
-            .filter_map(|task| match task {
-                DeferredTask::Obligation(obligation) => Some(obligation.goal),
-                _ => None,
-            })
-            .collect()
+        self.scheduler.pending_obligation_goals()
     }
 
     /// The retained type equalities that still wait.
     pub(super) fn pending_type_equalities(&self) -> Vec<TypeEquality<'db>> {
-        self.deferred
-            .iter()
-            .filter_map(|task| match task {
-                DeferredTask::TypeEquality(equality) => Some(equality.clone()),
-                _ => None,
-            })
-            .collect()
+        self.scheduler.pending_type_equalities()
     }
 
-    pub(super) fn register_pending_effects(&mut self, pending: PendingEffects) {
-        self.deferred.push(DeferredTask::Effects(pending))
+    pub(super) fn register_pending_effects(
+        &mut self,
+        pending: PendingEffects,
+    ) -> super::scheduler::TaskId {
+        self.scheduler
+            .push(super::scheduler::ScheduledTask::Effects(pending))
     }
 
     pub(super) fn take_pending_effects(&mut self) -> Vec<PendingEffects> {
-        let mut effects = Vec::new();
-        self.deferred.retain(|task| match task {
-            DeferredTask::Effects(pending) => {
-                effects.push(pending.clone());
-                false
+        self.scheduler.take_all_effects()
+    }
+
+    pub(super) fn wake_expr(&mut self, expr: ExprId) {
+        self.scheduler.wake_expr(expr);
+    }
+
+    pub(super) fn wake_closure(&mut self, closure_expr: ExprId) {
+        self.scheduler.wake_closure(closure_expr);
+    }
+
+    pub(super) fn pop_ready_in(
+        &mut self,
+        closure: Option<ClosureDef<'db>>,
+    ) -> Option<(
+        super::scheduler::TaskId,
+        super::scheduler::ScheduledTask<'db>,
+    )> {
+        let sites = &self.lexical_sites;
+        self.scheduler.pop_ready(|task| match (closure, task) {
+            (None, _) => true,
+            (Some(def), super::scheduler::ScheduledTask::Method(pending)) => {
+                sites[pending.site.0 as usize].closure_region.closure() == Some(def)
             }
-            _ => true,
-        });
-        effects
+            (Some(def), super::scheduler::ScheduledTask::Effects(pending)) => {
+                sites[pending.site.0 as usize].closure_region.closure() == Some(def)
+            }
+            (Some(_), _) => true,
+        })
     }
 
     /// The effect providers of the call `expr`, resolved after it was
@@ -2373,23 +2416,29 @@ impl<'db> TyCheckEnv<'db> {
 
     /// Whether a method call in `closure`'s body waits to resolve.
     pub(super) fn has_pending_method_in(&self, closure: ClosureDef<'db>) -> bool {
-        self.deferred.iter().any(|task| {
-            matches!(task, DeferredTask::Method(pending) if self.site_closure(pending.site) == Some(closure))
-        })
+        self.scheduler
+            .has_pending_method_in(closure, |site| self.site_closure(site))
     }
 
-    pub(super) fn register_pending_negation(&mut self, pending: PendingNegation) {
-        self.deferred.push(DeferredTask::Negation(pending))
+    pub(super) fn register_pending_negation(
+        &mut self,
+        pending: PendingNegation,
+    ) -> super::scheduler::TaskId {
+        self.scheduler
+            .push(super::scheduler::ScheduledTask::Negation(pending))
     }
 
+    #[allow(dead_code)]
     pub(super) fn take_pending_negation(&mut self, expr: ExprId) {
-        self.deferred.retain(
-            |task| !matches!(task, DeferredTask::Negation(pending) if pending.expr == expr),
-        );
+        self.scheduler.take_negation(expr);
     }
 
-    pub(super) fn register_type_equality(&mut self, equality: TypeEquality<'db>) {
-        self.deferred.push(DeferredTask::TypeEquality(equality))
+    pub(super) fn register_type_equality(
+        &mut self,
+        equality: TypeEquality<'db>,
+    ) -> super::scheduler::TaskId {
+        self.scheduler
+            .push(super::scheduler::ScheduledTask::TypeEquality(equality))
     }
 
     /// Completes the type checking environment by finalizing pending trait
@@ -2583,6 +2632,11 @@ impl<'db> TyCheckEnv<'db> {
     }
 
     pub(crate) fn scope(&self) -> ScopeId<'db> {
+        if let Some((node, scope)) = self.scope_override
+            && node == self.current_var_node
+        {
+            return scope;
+        }
         self.var_nodes[self.current_var_node.0 as usize].scope
     }
 
@@ -2610,8 +2664,8 @@ impl<'db> TyCheckEnv<'db> {
         }
     }
 
-    pub(super) fn take_deferred_tasks(&mut self) -> Vec<DeferredTask<'db>> {
-        std::mem::take(&mut self.deferred)
+    pub(super) fn take_deferred_tasks(&mut self) -> Vec<super::scheduler::ScheduledTask<'db>> {
+        self.scheduler.take_all_remaining()
     }
 }
 
@@ -3627,7 +3681,6 @@ impl<'db> CallRegion<'db> {
 pub(super) struct LexicalSite<'db> {
     #[allow(dead_code)]
     pub(super) parent: Option<SiteId>,
-    #[allow(dead_code)]
     pub(super) scope: ScopeId<'db>,
     #[allow(dead_code)]
     pub(super) quote_origin: Option<crate::hir_def::QuotedPathOrigin<'db>>,
@@ -3646,8 +3699,10 @@ pub(super) struct LexicalSite<'db> {
 
 pub(super) struct SavedLexicalEnv<'db> {
     prev_var_node: VarNodeId,
+    prev_scope_override: Option<(VarNodeId, ScopeId<'db>)>,
     prev_expr_stack_len: usize,
     swapped_closure_env: Option<ClosureDef<'db>>,
+    prev_resumed: Option<(CallRegion<'db>, keyed_effect_env::EffectEnv<'db>)>,
     prev_loop_stack: Vec<StmtId>,
     reopened_frames: bool,
     saved_with_frames: Option<Option<keyed_effect_env::EffectFrameNodeId>>,
@@ -3732,6 +3787,7 @@ pub(super) struct PendingNegation {
     pub inner: ExprId,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(super) enum DeferredTask<'db> {
     Obligation(TraitObligation<'db>),
