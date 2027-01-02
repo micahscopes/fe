@@ -7,7 +7,7 @@ use crate::{
             ty_def::TyId,
         },
     },
-    hir_def::{BinOp, Body, Expr, ExprId, FieldIndex, Partial, UnOp, scope_graph::ScopeId},
+    hir_def::{BinOp, Body, Expr, ExprId, FieldIndex, Partial, Stmt, UnOp, scope_graph::ScopeId},
 };
 use num_traits::ToPrimitive;
 use salsa::SalsaValue;
@@ -218,6 +218,14 @@ pub fn is_grant_place_expr(
         Partial::Present(
             Expr::Call(..) | Expr::MethodCall(..) | Expr::Bin(_, _, BinOp::Index) | Expr::Try(_),
         ) if is_access(expr) => true,
+        Partial::Present(Expr::Block(stmts, _)) if is_access(expr) => {
+            let Some(Partial::Present(Stmt::Expr(tail))) =
+                stmts.last().map(|stmt| stmt.data(db, body))
+            else {
+                return false;
+            };
+            is_grant_place_expr(db, body, *tail, is_access)
+        }
         Partial::Present(Expr::Field(base, _) | Expr::Bin(base, _, BinOp::Index)) => {
             is_grant_place_expr(db, body, *base, is_access)
         }

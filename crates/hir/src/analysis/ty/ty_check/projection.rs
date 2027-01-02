@@ -5,8 +5,8 @@
 //! `if`, `match` and `with` yield through their tails. Each yield site's shape
 //! is recorded for lowering.
 use super::{
-    Callable, EffectArgTarget, ExprProp, SumShapeOp, TraitObligationOutcome, TyChecker,
-    ValuePathRef,
+    CallAdmission, Callable, EffectArgTarget, ExprProp, MutPlaceStatus, ProductGrant, SumShapeOp,
+    TraitObligationOutcome, TyChecker, ValuePathRef,
     callable::place_borrow_suggestion,
     env::{TraitObligation, TraitObligationOrigin},
 };
@@ -87,9 +87,17 @@ impl<'db> TyChecker<'db> {
             .shape
             .as_ref()
             .is_some_and(|given| !given.grants(self.db, shape))
-            && self.select_mut_place(expr)
         {
-            prop = self.env.typed_expr(expr).expect("yield site is typed");
+            match self.select_mut_place(expr) {
+                MutPlaceStatus::Selected => {
+                    prop = self.env.typed_expr(expr).expect("yield site is typed");
+                }
+                MutPlaceStatus::Rejected => {
+                    self.consume_access(expr);
+                    return;
+                }
+                MutPlaceStatus::NotElevatable => {}
+            }
         }
         // A projection call or `ref p`/`mut p` grants its own accesses.
         if let Some(given) = &prop.shape {
@@ -160,12 +168,12 @@ impl<'db> TyChecker<'db> {
     /// a block's tail (`{ xs.at(i) }`), `?` (`xs.find(v)?`) and the
     /// elements of an unsafe split (`unsafe { (xs.at(i), ys.at(j)) }`).
     /// Returns whether the place is mutable.
-    pub(super) fn select_mut_place(&mut self, expr: ExprId) -> bool {
+    pub(super) fn select_mut_place(&mut self, expr: ExprId) -> MutPlaceStatus {
         let Some(prop) = self.env.typed_expr(expr) else {
-            return false;
+            return MutPlaceStatus::NotElevatable;
         };
         if prop.is_mut {
-            return true;
+            return MutPlaceStatus::Selected;
         }
         if self
             .env
@@ -177,8 +185,9 @@ impl<'db> TyChecker<'db> {
         let shape = match self.env.expr_data(expr) {
             // A field, array element or place entry is a place of its base.
             Partial::Present(Expr::Field(base, _) | Expr::Bin(base, _, BinOp::Index)) => {
-                if !self.select_mut_place(*base) {
-                    return false;
+                match self.select_mut_place(*base) {
+                    MutPlaceStatus::Selected => {}
+                    other => return other,
                 }
                 prop.shape.as_ref().map(|shape| match shape {
                     Shape::Access(_, ty) => Shape::Access(BorrowKind::Mut, *ty),
@@ -190,27 +199,26 @@ impl<'db> TyChecker<'db> {
                 let Some(Partial::Present(Stmt::Expr(tail))) =
                     stmts.last().map(|stmt| stmt.data(self.db, self.body()))
                 else {
-                    return false;
+                    return MutPlaceStatus::NotElevatable;
                 };
-                if !self.select_mut_place(*tail) {
-                    return false;
+                match self.select_mut_place(*tail) {
+                    MutPlaceStatus::Selected => {}
+                    other => return other,
                 }
                 self.env.typed_expr(*tail).and_then(|tail| tail.shape)
             }
             // `e?` and `e.unwrap()` grant the payload of what `e` does.
-            Partial::Present(Expr::Try(inner)) => {
-                let Some(shape) = self.select_mut_payload(*inner, &prop) else {
-                    return false;
-                };
-                shape
-            }
+            Partial::Present(Expr::Try(inner)) => match self.select_mut_payload(*inner, &prop) {
+                Ok(shape) => shape,
+                Err(status) => return status,
+            },
             Partial::Present(Expr::MethodCall(receiver, ..))
                 if self.env.sum_shape_op(expr) == Some(SumShapeOp::Unwrap) =>
             {
-                let Some(shape) = self.select_mut_payload(*receiver, &prop) else {
-                    return false;
-                };
-                shape
+                match self.select_mut_payload(*receiver, &prop) {
+                    Ok(shape) => shape,
+                    Err(status) => return status,
+                }
             }
             // An unsafe split grants what its access elements do, a product
             // of accesses among them.
@@ -219,17 +227,27 @@ impl<'db> TyChecker<'db> {
                 let outer = self.split_demand.replace(expr);
                 // Every access element is asked, whatever an earlier one
                 // answers, so each reports what it cannot pass `mut`.
-                let mut all = true;
+                let mut status = MutPlaceStatus::Selected;
                 for &elem in &elems {
-                    all &= self.env.typed_expr(elem).is_some_and(|elem| {
+                    let already_ok = self.env.typed_expr(elem).is_some_and(|elem| {
                         !elem
                             .shape
                             .is_some_and(|shape| shape.has_access_of(self.db, BorrowKind::Ref))
-                    }) || self.select_mut_place(elem);
+                    });
+                    if !already_ok {
+                        match self.select_mut_place(elem) {
+                            MutPlaceStatus::Selected => {}
+                            MutPlaceStatus::NotElevatable => status = MutPlaceStatus::NotElevatable,
+                            MutPlaceStatus::Rejected if status == MutPlaceStatus::Selected => {
+                                status = MutPlaceStatus::Rejected;
+                            }
+                            MutPlaceStatus::Rejected => {}
+                        }
+                    }
                 }
                 self.split_demand = outer;
-                if !all {
-                    return false;
+                if status != MutPlaceStatus::Selected {
+                    return status;
                 }
                 Some(Shape::Tuple(
                     elems
@@ -241,7 +259,7 @@ impl<'db> TyChecker<'db> {
                         .collect(),
                 ))
             }
-            _ => return false,
+            _ => return MutPlaceStatus::NotElevatable,
         };
         self.env.type_expr(
             expr,
@@ -251,20 +269,21 @@ impl<'db> TyChecker<'db> {
                 ..prop
             },
         );
-        true
+        MutPlaceStatus::Selected
     }
 
     /// The shape of the payload of `inner`, a sum shape that `?` or `unwrap`
-    /// takes, once `inner` is selected at `mut`; `None` if it cannot be.
+    /// takes, once `inner` is selected at `mut`; otherwise why it cannot be.
     fn select_mut_payload(
         &mut self,
         inner: ExprId,
         prop: &ExprProp<'db>,
-    ) -> Option<Option<Shape<'db>>> {
-        if !self.select_mut_place(inner) {
-            return None;
+    ) -> Result<Option<Shape<'db>>, MutPlaceStatus> {
+        match self.select_mut_place(inner) {
+            MutPlaceStatus::Selected => {}
+            other => return Err(other),
         }
-        Some(
+        Ok(
             match self.env.typed_expr(inner).and_then(|inner| inner.shape) {
                 Some(Shape::Sum { payload, .. }) => Some(*payload),
                 _ => prop.shape.clone(),
@@ -285,10 +304,12 @@ impl<'db> TyChecker<'db> {
             Partial::Present(Expr::Tuple(elems)) if self.env.is_unsafe_split(expr) => elems
                 .iter()
                 .filter(|&&elem| {
-                    self.env
-                        .typed_expr(elem)
-                        .and_then(|elem| elem.shape)
-                        .is_some_and(|shape| shape.has_access_of(self.db, BorrowKind::Ref))
+                    !self.env.is_rejected_for_lowering(elem)
+                        && self
+                            .env
+                            .typed_expr(elem)
+                            .and_then(|elem| elem.shape)
+                            .is_some_and(|shape| shape.has_access_of(self.db, BorrowKind::Ref))
                 })
                 .map(|elem| elem.span(self.body()).into())
                 .collect(),
@@ -300,19 +321,18 @@ impl<'db> TyChecker<'db> {
     /// as a use of its result that needs `mut` asks. Each argument a `mut?`
     /// parameter or a product's `mut?` part takes is then passed `mut`: a
     /// receiver is accessed implicitly, and any other argument must be a
-    /// `mut` access. The base
-    /// of an index that is an immutable place leaves the index at `ref`, for
-    /// the use to report as it reports any immutable place; any other
-    /// argument that cannot be `mut` is reported, and the call is still
-    /// `mut`.
-    fn select_mut_call(&mut self, expr: ExprId, prop: ExprProp<'db>) -> bool {
+    /// `mut` access. The base of an index that is an immutable place leaves
+    /// the index at `ref`, for the use to report as it reports any immutable
+    /// place; any other failure reports its diagnostic, rejects `expr` for
+    /// lowering, and leaves the call unupgraded.
+    fn select_mut_call(&mut self, expr: ExprId, prop: ExprProp<'db>) -> MutPlaceStatus {
         let mut callable = self
             .env
             .callable_expr(expr)
             .cloned()
             .expect("a `mut?` call is resolved");
         let CallableDef::Func(func) = callable.callable_def() else {
-            return false;
+            return MutPlaceStatus::NotElevatable;
         };
         let (receiver, args): (Option<ExprId>, Vec<ExprId>) = match self.env.expr_data(expr) {
             Partial::Present(Expr::MethodCall(receiver, _, _, args)) => (
@@ -328,16 +348,19 @@ impl<'db> TyChecker<'db> {
             Partial::Present(Expr::Bin(base, index, BinOp::Index)) => {
                 (Some(*base), vec![*base, *index])
             }
-            _ => return false,
+            _ => return MutPlaceStatus::NotElevatable,
         };
+        let mut rejected = self.env.is_rejected_for_lowering(expr);
         for (param, arg) in func.params(self.db).zip(args) {
             if Some(arg) != receiver {
                 if let Some(at_ref) = param.product(self.db, Some(BorrowKind::Ref))
                     && let Some(at_mut) = param.product(self.db, Some(BorrowKind::Mut))
                 {
-                    self.select_mut_parts(arg, at_ref, at_mut);
-                } else if param.is_maybe_mut(self.db) {
-                    self.select_mut_arg(arg);
+                    if !self.select_mut_parts(arg, at_ref, at_mut).is_admitted() {
+                        rejected = true;
+                    }
+                } else if param.is_maybe_mut(self.db) && !self.select_mut_arg(arg).is_admitted() {
+                    rejected = true;
                 }
                 continue;
             }
@@ -350,16 +373,21 @@ impl<'db> TyChecker<'db> {
             if arg_prop.access() != Some(BorrowKind::Mut)
                 && !arg_prop.ty.has_invalid(self.db)
                 && !arg_prop.is_mut
-                && !self.select_mut_place(arg)
-                && self.env.is_place_expr(arg)
             {
-                if matches!(self.env.expr_data(expr), Partial::Present(Expr::Bin(..))) {
-                    return false;
+                match self.select_mut_place(arg) {
+                    MutPlaceStatus::Selected => {}
+                    MutPlaceStatus::Rejected => rejected = true,
+                    MutPlaceStatus::NotElevatable if self.env.is_place_expr(arg) => {
+                        if matches!(self.env.expr_data(expr), Partial::Present(Expr::Bin(..))) {
+                            return MutPlaceStatus::NotElevatable;
+                        }
+                        self.report_cannot_borrow_mut(arg, arg.span(self.body()).into());
+                        rejected = true;
+                    }
+                    MutPlaceStatus::NotElevatable => {}
                 }
-                self.report_cannot_borrow_mut(arg, arg.span(self.body()).into());
             }
         }
-        callable.set_mode(Some(BorrowKind::Mut));
         // At `mut`, the callee's `mut?` bounds and effects are `mut`, and a
         // trait method needs a `mut` implementation of its trait. Each effect
         // resolved at `ref` that the callee takes `mut` at `mut` needs a
@@ -388,16 +416,31 @@ impl<'db> TyChecker<'db> {
                 if let EffectArgTarget::Declared(binding_idx) = arg.target
                     && mut_at_mut(binding_idx)
                 {
-                    arg.required_mut = true;
                     raised.push((binding_idx, arg.key));
                 }
             }
         }
-        for (binding_idx, key) in raised {
-            if let Some(&provider) = self.effect_providers.get(&(expr, binding_idx)) {
-                self.require_mut_provider(span.clone(), func, key, provider);
+        for &(binding_idx, key) in &raised {
+            if let Some(&provider) = self.effect_providers.get(&(expr, binding_idx))
+                && !self.require_mut_provider(span.clone(), func, key, provider)
+            {
+                rejected = true;
             }
         }
+        if rejected {
+            self.env.reject_call_for_lowering(expr, callable);
+            return MutPlaceStatus::Rejected;
+        }
+        if let Some(args) = self.env.call_effect_args_mut(expr) {
+            for arg in args.iter_mut().filter(|arg| !arg.required_mut) {
+                if let EffectArgTarget::Declared(binding_idx) = arg.target
+                    && mut_at_mut(binding_idx)
+                {
+                    arg.required_mut = true;
+                }
+            }
+        }
+        callable.set_mode(Some(BorrowKind::Mut));
         callable.process_maybe_mut_constraints(self, expr, span.clone());
         if let Some(inst) = callable.trait_inst()
             && func.containing_trait(self.db).is_some()
@@ -425,20 +468,24 @@ impl<'db> TyChecker<'db> {
                 ..prop
             },
         );
-        true
+        MutPlaceStatus::Selected
     }
 
     /// Passes `arg`, which a `mut?` parameter takes, `mut`: it must be a `mut`
     /// access, or a `mut?` result, which is asked for `mut` in turn.
-    fn select_mut_arg(&mut self, arg: ExprId) {
+    fn select_mut_arg(&mut self, arg: ExprId) -> CallAdmission {
         let Some(arg_prop) = self.env.typed_expr(arg) else {
-            return;
+            return CallAdmission::Admitted;
         };
-        if arg_prop.access() == Some(BorrowKind::Mut)
-            || arg_prop.ty.has_invalid(self.db)
-            || arg_prop.access().is_some() && self.select_mut_place(arg)
-        {
-            return;
+        if arg_prop.access() == Some(BorrowKind::Mut) || arg_prop.ty.has_invalid(self.db) {
+            return CallAdmission::Admitted;
+        }
+        if arg_prop.access().is_some() {
+            match self.select_mut_place(arg) {
+                MutPlaceStatus::Selected => return CallAdmission::Admitted,
+                MutPlaceStatus::Rejected => return CallAdmission::Rejected,
+                MutPlaceStatus::NotElevatable => {}
+            }
         }
         let span = arg.span(self.body()).into();
         let split = self
@@ -458,27 +505,41 @@ impl<'db> TyChecker<'db> {
                 split,
             });
         }
+        CallAdmission::Rejected
     }
 
     /// Passes the parts of `arg`, which a product parameter of `at_ref` at
     /// `ref` and `at_mut` at `mut` takes, `mut` where the two differ: the
     /// elements of a tuple at its `mut?` parts, or a projection's result,
     /// which must grant `at_mut`.
-    fn select_mut_parts(&mut self, arg: ExprId, at_ref: &Shape<'db>, at_mut: &Shape<'db>) {
+    fn select_mut_parts(
+        &mut self,
+        arg: ExprId,
+        at_ref: &Shape<'db>,
+        at_mut: &Shape<'db>,
+    ) -> CallAdmission {
         if at_ref == at_mut {
-            return;
+            return CallAdmission::Admitted;
         }
         match (at_ref, at_mut, self.env.expr_data(arg)) {
             (Shape::Access(..), Shape::Access(..), _) => self.select_mut_arg(arg),
             (Shape::Tuple(at_ref), Shape::Tuple(at_mut), Partial::Present(Expr::Tuple(elems)))
                 if self.env.is_product_arg(arg) =>
             {
+                let mut admission = CallAdmission::Admitted;
                 for ((elem, at_ref), at_mut) in elems.clone().into_iter().zip(at_ref).zip(at_mut) {
-                    self.select_mut_parts(elem, at_ref, at_mut);
+                    admission = admission.and(self.select_mut_parts(elem, at_ref, at_mut));
                 }
+                admission
             }
-            _ if self.grants_product(arg, at_mut) => {}
-            _ => self.report_product_arg(arg, at_mut, true),
+            _ => match self.grants_product(arg, at_mut) {
+                ProductGrant::Granted => CallAdmission::Admitted,
+                ProductGrant::Rejected => CallAdmission::Rejected,
+                ProductGrant::NotGranted => {
+                    self.report_product_arg(arg, at_mut, true);
+                    CallAdmission::Rejected
+                }
+            },
         }
     }
 
@@ -513,17 +574,24 @@ impl<'db> TyChecker<'db> {
 
     /// Whether `arg`, a projection's result, grants the parts of `product`.
     /// A `mut?` call is asked for `mut` when a part needs it.
-    pub(super) fn grants_product(&mut self, arg: ExprId, product: &Shape<'db>) -> bool {
+    pub(super) fn grants_product(&mut self, arg: ExprId, product: &Shape<'db>) -> ProductGrant {
         let grants = |this: &Self| {
             this.env
                 .typed_expr(arg)
                 .and_then(|prop| prop.shape)
                 .is_some_and(|granted| granted.grants(this.db, product))
         };
-        grants(self)
-            || product.has_access_of(self.db, BorrowKind::Mut)
-                && self.select_mut_place(arg)
-                && grants(self)
+        if grants(self) {
+            return ProductGrant::Granted;
+        }
+        if product.has_access_of(self.db, BorrowKind::Mut) {
+            return match self.select_mut_place(arg) {
+                MutPlaceStatus::Selected if grants(self) => ProductGrant::Granted,
+                MutPlaceStatus::Rejected => ProductGrant::Rejected,
+                _ => ProductGrant::NotGranted,
+            };
+        }
+        ProductGrant::NotGranted
     }
 
     /// Marks `expr` as used as an access. A block forwards the access of its

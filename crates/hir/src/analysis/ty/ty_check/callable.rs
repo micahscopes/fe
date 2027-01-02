@@ -836,12 +836,12 @@ impl<'db> Callable<'db> {
         span: LazyCallArgListSpan<'db>,
         receiver: Option<(ExprId, ExprProp<'db>)>,
         already_typed: bool,
-    ) {
+    ) -> super::CallAdmission {
         let db = tc.db;
 
         let Some(params) = tc.call_params(self, span.clone().into()) else {
             tc.env.reject_expr_for_lowering(expr);
-            return;
+            return super::CallAdmission::Rejected;
         };
         let expected_arity = params.len();
         let given_arity = if receiver.is_some() {
@@ -861,7 +861,7 @@ impl<'db> Callable<'db> {
             };
             tc.push_diag(diag);
             tc.env.reject_expr_for_lowering(expr);
-            return;
+            return super::CallAdmission::Rejected;
         }
 
         let mut args = if let Some((receiver_expr, receiver_prop)) = receiver {
@@ -951,10 +951,12 @@ impl<'db> Callable<'db> {
 
         // No parameter names an extra argument, and the finalizer checks
         // that C can take its inferred type.
+        let mut admission = super::CallAdmission::Admitted;
         let extras = args.split_off(expected_arity);
         for extra in &extras {
             if let Some(label_span) = &extra.label_span {
                 tc.push_diag(BodyDiag::VariadicArgLabel(label_span.clone()));
+                admission = super::CallAdmission::Rejected;
             }
         }
         self.variadic_arg_tys = extras
@@ -983,6 +985,7 @@ impl<'db> Callable<'db> {
                     expected: expected_label,
                 };
                 tc.push_diag(diag);
+                admission = super::CallAdmission::Rejected;
             }
 
             // A concrete caller knows a shape the callee names opaquely:
@@ -997,6 +1000,7 @@ impl<'db> Callable<'db> {
                 );
                 if had_type_eval || is_ctor {
                     tc.env.reject_expr_for_lowering(expr);
+                    admission = super::CallAdmission::Rejected;
                     let declared_invalid = self
                         .callable_def
                         .param_shapes(db, self.mode)
@@ -1022,14 +1026,16 @@ impl<'db> Callable<'db> {
             let mut actual = given.expr_prop.ty;
 
             let is_receiver = has_receiver && i == 0;
-            let diagnosed = check_param_arg(tc, &mut given, &shape, is_receiver);
+            let param_admission = check_param_arg(tc, &mut given, &shape, is_receiver);
+            admission = admission.and(param_admission);
 
-            if !diagnosed {
+            if param_admission.is_admitted() {
                 actual = tc.equate_ty(actual, expected, given.expr_span.clone());
             }
             checked_inputs.push(tc.normalize_ty(actual));
         }
         self.checked_input_tys = Some(checked_inputs);
+        admission
     }
 
     /// The type of a string literal `expr` passed to a parameter of type
@@ -1178,40 +1184,53 @@ fn expr_hint<'db>(db: &'db dyn HirAnalysisDb, body: Body<'db>, expr: ExprId) -> 
 }
 
 /// Checks `arg` against a parameter of `mode`, or the receiver: a view or
-/// `mut` parameter accesses the caller's place. Returns whether it reported
-/// an error.
+/// `mut` parameter accesses the caller's place. Returns whether the argument
+/// satisfies the mode contract.
 fn check_arg_mode<'db>(
     tc: &mut TyChecker<'db>,
     arg: &mut CallArg<'db>,
     mode: FuncParamMode,
     is_receiver: bool,
-) -> bool {
+) -> super::CallAdmission {
     let db = tc.db;
     // A view or `mut` parameter accesses the caller's place for the
     // call. An argument that is already an access (`ref p`, `mut p`, a
     // projection's result) is used as one; a receiver is accessed
     // implicitly; any other `mut` argument must be written `mut p`.
     // A `mut self` receiver needs a mutable place.
-    if is_receiver
-        && mode == FuncParamMode::Mut
-        && !arg.expr_prop.is_mut
-        && tc.select_mut_place(arg.expr)
-    {
-        arg.expr_prop = tc
-            .env
-            .typed_expr(arg.expr)
-            .expect("selected place is typed");
+    if is_receiver && mode == FuncParamMode::Mut && !arg.expr_prop.is_mut {
+        match tc.select_mut_place(arg.expr) {
+            super::MutPlaceStatus::Selected => {
+                arg.expr_prop = tc
+                    .env
+                    .typed_expr(arg.expr)
+                    .expect("selected place is typed");
+            }
+            super::MutPlaceStatus::Rejected => {
+                if arg.expr_prop.access().is_some() {
+                    tc.consume_access(arg.expr);
+                }
+                return super::CallAdmission::Rejected;
+            }
+            super::MutPlaceStatus::NotElevatable => {}
+        }
     }
     // A `mut?` call passed to a `mut` parameter is called at `mut`.
-    if !is_receiver
-        && mode == FuncParamMode::Mut
-        && arg.expr_prop.access() == Some(BorrowKind::Ref)
-        && tc.select_mut_place(arg.expr)
+    if !is_receiver && mode == FuncParamMode::Mut && arg.expr_prop.access() == Some(BorrowKind::Ref)
     {
-        arg.expr_prop = tc.env.typed_expr(arg.expr).expect("selected call is typed");
+        match tc.select_mut_place(arg.expr) {
+            super::MutPlaceStatus::Selected => {
+                arg.expr_prop = tc.env.typed_expr(arg.expr).expect("selected call is typed");
+            }
+            super::MutPlaceStatus::Rejected => {
+                tc.consume_access(arg.expr);
+                return super::CallAdmission::Rejected;
+            }
+            super::MutPlaceStatus::NotElevatable => {}
+        }
     }
     let access = arg.expr_prop.access();
-    let mut diagnosed = false;
+    let mut admission = super::CallAdmission::Admitted;
     match mode {
         FuncParamMode::Own => {}
         FuncParamMode::View => {
@@ -1238,12 +1257,12 @@ fn check_arg_mode<'db>(
                 suggestion: place_borrow_suggestion(db, tc.body(), arg.expr, BorrowKind::Mut),
                 split: None,
             });
-            diagnosed = true;
+            admission = super::CallAdmission::Rejected;
         }
         FuncParamMode::Mut if is_receiver && access.is_none() => {
             if !arg.expr_prop.is_mut && tc.env.is_place_expr(arg.expr) {
                 tc.report_cannot_borrow_mut(arg.expr, arg.expr_span.clone());
-                diagnosed = true;
+                admission = super::CallAdmission::Rejected;
             }
         }
         // A closure literal is a temporary its callee may mutate:
@@ -1255,7 +1274,7 @@ fn check_arg_mode<'db>(
                 Partial::Present(Expr::Closure { .. })
             ) || tc.env.value_path_ref(arg.expr) == Some(ValuePathRef::FunctionItem) => {}
         FuncParamMode::Mut => {
-            diagnosed = true;
+            admission = super::CallAdmission::Rejected;
             if access.is_some() {
                 tc.consume_access(arg.expr);
                 tc.report_cannot_borrow_mut(arg.expr, arg.expr_span.clone());
@@ -1278,17 +1297,17 @@ fn check_arg_mode<'db>(
             }
         }
     }
-    diagnosed
+    admission
 }
 
 /// Checks `arg` against a parameter of `shape`, or the receiver. Returns
-/// whether it reported an error.
+/// whether the argument satisfies the shape contract.
 fn check_param_arg<'db>(
     tc: &mut TyChecker<'db>,
     arg: &mut CallArg<'db>,
     shape: &Shape<'db>,
     is_receiver: bool,
-) -> bool {
+) -> super::CallAdmission {
     if let Some(mode) = shape.param_mode() {
         return check_arg_mode(tc, arg, mode, is_receiver);
     }
@@ -1297,13 +1316,20 @@ fn check_param_arg<'db>(
     };
     // An opaque shape takes a value of it at its mode, which a value
     // granting it is: a `mut?` call is asked for `mut` if the shape is.
-    if tc.grants_product(arg.expr, shape) {
-        tc.consume_access(arg.expr);
-        return false;
+    match tc.grants_product(arg.expr, shape) {
+        super::ProductGrant::Granted => {
+            tc.consume_access(arg.expr);
+            return super::CallAdmission::Admitted;
+        }
+        super::ProductGrant::Rejected => {
+            tc.consume_access(arg.expr);
+            return super::CallAdmission::Rejected;
+        }
+        super::ProductGrant::NotGranted => {}
     }
     // A value of the shape at another mode.
     let Some(Shape::Opaque(given)) = tc.env.typed_expr(arg.expr).and_then(|prop| prop.shape) else {
-        return false;
+        return super::CallAdmission::Admitted;
     };
     tc.consume_access(arg.expr);
     let db = tc.db;
@@ -1312,18 +1338,18 @@ fn check_param_arg<'db>(
         expected: TyId::shape_part(db, ShapeCon::Value, *required),
         given: TyId::shape_part(db, ShapeCon::Value, given),
     });
-    true
+    super::CallAdmission::Rejected
 }
 
 /// Checks `arg`, passed to a product parameter of `product`: a tuple whose
 /// elements are passed to the parts as arguments of the parts' modes, or a
-/// projection's result granting the parts. Returns whether it reported an
-/// error.
+/// projection's result granting the parts. Returns whether the argument
+/// satisfies the product contract.
 fn check_product_arg<'db>(
     tc: &mut TyChecker<'db>,
     arg: &CallArg<'db>,
     product: &Shape<'db>,
-) -> bool {
+) -> super::CallAdmission {
     let db = tc.db;
     let Shape::Tuple(parts) = product else {
         unreachable!("a product is a tuple of parts")
@@ -1332,23 +1358,30 @@ fn check_product_arg<'db>(
         && elems.len() == parts.len()
     {
         tc.env.record_product_arg(arg.expr);
-        let mut diagnosed = false;
+        let mut admission = super::CallAdmission::Admitted;
         for (&elem, part) in elems.iter().zip(parts) {
             let prop = tc
                 .env
                 .typed_expr(elem)
                 .unwrap_or_else(|| ExprProp::invalid(db));
             let mut elem = CallArg::new(None, elem, prop, None, elem.span(tc.body()).into());
-            diagnosed |= check_param_arg(tc, &mut elem, part, false);
+            admission = admission.and(check_param_arg(tc, &mut elem, part, false));
         }
-        return diagnosed;
+        return admission;
     }
-    if tc.grants_product(arg.expr, product) {
-        tc.consume_access(arg.expr);
-        return false;
+    match tc.grants_product(arg.expr, product) {
+        super::ProductGrant::Granted => {
+            tc.consume_access(arg.expr);
+            return super::CallAdmission::Admitted;
+        }
+        super::ProductGrant::Rejected => {
+            tc.consume_access(arg.expr);
+            return super::CallAdmission::Rejected;
+        }
+        super::ProductGrant::NotGranted => {}
     }
     tc.report_product_arg(arg.expr, product, false);
-    true
+    super::CallAdmission::Rejected
 }
 
 /// The lowered representation of [`HirCallArg`]

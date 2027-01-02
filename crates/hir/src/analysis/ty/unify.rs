@@ -326,10 +326,9 @@ where
                 }
             }
 
-            (TyData::Invalid(_), _)
-            | (_, TyData::Invalid(_))
-            | (TyData::Never, _)
-            | (_, TyData::Never) => Ok(()),
+            (TyData::Invalid(_), _) | (_, TyData::Invalid(_)) | (TyData::Never, TyData::Never) => {
+                Ok(())
+            }
 
             (TyData::ConstTy(const_ty1), TyData::ConstTy(const_ty2)) => {
                 if const_ty1 == const_ty2 {
@@ -823,8 +822,6 @@ where
                 if value.is_integral(self.db) {
                     self.table
                         .unify_var_value(root_var.key, InferenceValue::Bound(value))
-                } else if value.is_never(self.db) {
-                    Ok(())
                 } else {
                     Err(UnificationError::TypeMismatch)
                 }
@@ -832,10 +829,6 @@ where
 
             TyVarSort::String { min_len, .. } => {
                 let (base, args) = value.decompose_ty_app(self.db);
-
-                if base.is_never(self.db) {
-                    return Ok(());
-                }
 
                 if value.is_core_dyn_string(self.db) {
                     return self

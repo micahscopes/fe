@@ -1978,6 +1978,7 @@ fn typed_body_for_bodyless_func<'db>(
         const_refs: SecondaryMap::new(),
         value_path_refs: SecondaryMap::new(),
         type_construct_lowerings: BTreeMap::new(),
+        diagnostic_callables: BTreeMap::new(),
         semantic_expr_lowering: BTreeMap::new(),
         record_init_lowering: SecondaryMap::new(),
         closure_infos: SecondaryMap::new(),
@@ -2090,6 +2091,42 @@ pub(crate) struct TyCheckerSnapshot<'db> {
     table: Snapshot<InPlace<InferenceKey<'db>>>,
     deferred_len: usize,
     pending_dependency: Option<String>,
+}
+
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CallAdmission {
+    Admitted,
+    Rejected,
+}
+
+impl CallAdmission {
+    pub(super) fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Admitted, Self::Admitted) => Self::Admitted,
+            _ => Self::Rejected,
+        }
+    }
+
+    pub(super) fn is_admitted(self) -> bool {
+        matches!(self, Self::Admitted)
+    }
+}
+
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MutPlaceStatus {
+    Selected,
+    NotElevatable,
+    Rejected,
+}
+
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProductGrant {
+    Granted,
+    NotGranted,
+    Rejected,
 }
 
 enum TraitObligationOutcome<'db> {
@@ -3234,7 +3271,15 @@ impl<'db> TyChecker<'db> {
                 equality.span.clone(),
             );
         }
-        match self.table.unify(equality.actual, equality.expected) {
+        let unified = if equality.actual.is_never(self.db)
+            && *equality.expected.kind(self.db) == Kind::Star
+            && !matches!(equality.expected.data(self.db), TyData::TyVar(_))
+        {
+            Ok(())
+        } else {
+            self.table.unify(equality.actual, equality.expected)
+        };
+        match unified {
             Err(UnificationError::PendingDependency) => {
                 self.env
                     .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
@@ -3619,7 +3664,7 @@ impl<'db> TyChecker<'db> {
             call_span.args()
         };
 
-        callable.check_args(
+        let args_admission = callable.check_args(
             self,
             expr,
             call_args,
@@ -3630,38 +3675,47 @@ impl<'db> TyChecker<'db> {
 
         callable.process_constraints(self, expr, span);
 
-        let ret_ty = self.normalize_ty(callable.ret_ty(db));
-        match self.table.unify(expr_ty, ret_ty) {
-            Err(UnificationError::PendingDependency) => {
-                self.env
-                    .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
-                return;
-            }
-            Ok(()) => {}
-            Err(UnificationError::TypeMismatch) => {
-                self.push_diag(BodyDiag::TypeMismatch {
-                    span: expr.span(body).into(),
-                    expected: expr_ty,
-                    given: ret_ty,
-                });
-                return;
-            }
-            Err(UnificationError::OccursCheckFailed) => {
-                let span = expr.span(body).into();
-                self.push_diag(BodyDiag::InfiniteOccurrence(span));
-                return;
-            }
-        }
-
-        self.check_callable_effects(expr, &mut callable);
-
         if let Some(kind) = self.code_region_method_kind(recv_ty, method_name)
             && call_args.len() == 1
         {
-            self.env
-                .register_code_region_intrinsic(expr, callable, call_args[0].expr, kind);
+            let ret_ty = self.normalize_ty(callable.ret_ty(db));
+            match self.table.unify(expr_ty, ret_ty) {
+                Err(UnificationError::PendingDependency) => {
+                    self.env
+                        .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+                    self.env.reject_call_for_lowering(expr, callable);
+                    return;
+                }
+                Ok(()) => {}
+                Err(UnificationError::TypeMismatch) => {
+                    self.push_diag(BodyDiag::TypeMismatch {
+                        span: expr.span(body).into(),
+                        expected: expr_ty,
+                        given: ret_ty,
+                    });
+                    self.env.reject_call_for_lowering(expr, callable);
+                    return;
+                }
+                Err(UnificationError::OccursCheckFailed) => {
+                    let span = expr.span(body).into();
+                    self.push_diag(BodyDiag::InfiniteOccurrence(span));
+                    self.env.reject_call_for_lowering(expr, callable);
+                    return;
+                }
+            }
+            let effects_ok = self.check_callable_effects(expr, &mut callable);
+            if args_admission.is_admitted()
+                && effects_ok.is_admitted()
+                && !self.env.is_rejected_for_lowering(expr)
+            {
+                self.env
+                    .register_code_region_intrinsic(expr, callable, call_args[0].expr, kind);
+            } else {
+                self.env.reject_call_for_lowering(expr, callable);
+            }
         } else {
-            self.env.register_semantic_call(expr, callable);
+            let _ =
+                self.finalize_and_admit_call(expr, callable, args_admission, Some(expr_ty), None);
         }
     }
 
@@ -4352,8 +4406,16 @@ impl<'db> TyChecker<'db> {
         };
         // A `mut` binding of an access component asks the `mut?` call the
         // source grants through for `mut`, as an earlier arm may have.
-        let split_reads = if self.pattern_asks_mut(pat, shape) && !self.select_mut_place(source) {
-            self.split_read_accesses(source)
+        let mut mut_rejected = false;
+        let split_reads = if self.pattern_asks_mut(pat, shape) {
+            match self.select_mut_place(source) {
+                MutPlaceStatus::Selected => Vec::new(),
+                MutPlaceStatus::Rejected => {
+                    mut_rejected = true;
+                    Vec::new()
+                }
+                MutPlaceStatus::NotElevatable => self.split_read_accesses(source),
+            }
         } else {
             Vec::new()
         };
@@ -4382,7 +4444,7 @@ impl<'db> TyChecker<'db> {
             AccessBinding::Result
         };
         self.split_reads = split_reads;
-        self.bind_pattern_accesses(pat, shape, authority, binding);
+        self.bind_pattern_accesses(pat, shape, authority, binding, mut_rejected);
         self.split_reads.clear();
     }
 
@@ -4470,18 +4532,26 @@ impl<'db> TyChecker<'db> {
         {
             return prop;
         }
-        let prop = if mut_pat.is_some() && !prop.is_mut && self.select_mut_place(scrutinee) {
-            self.env
-                .typed_expr(scrutinee)
-                .expect("selected place is typed")
+        let (prop, mut_rejected) = if mut_pat.is_some() && !prop.is_mut {
+            match self.select_mut_place(scrutinee) {
+                MutPlaceStatus::Selected => (
+                    self.env
+                        .typed_expr(scrutinee)
+                        .expect("selected place is typed"),
+                    false,
+                ),
+                MutPlaceStatus::Rejected => (prop, true),
+                MutPlaceStatus::NotElevatable => (prop, false),
+            }
         } else {
-            prop
+            (prop, false)
         };
         if prop.shape.is_some() {
             return prop;
         }
         if let Some(mut_pat) = mut_pat
             && !prop.is_mut
+            && !mut_rejected
         {
             self.report_cannot_borrow_mut(scrutinee, mut_pat.span(self.body()).into());
         }
@@ -4705,16 +4775,19 @@ impl<'db> TyChecker<'db> {
         shape: &Shape<'db>,
         authority: bool,
         binding: AccessBinding,
+        suppress_mut_of_read: bool,
     ) {
         let Partial::Present(pat_data) = pat.data(self.db, self.body()) else {
             return;
         };
         match (shape, pat_data) {
             (Shape::Owned(_), _) | (_, Pat::WildCard | Pat::Rest | Pat::Lit(_)) => {}
-            (Shape::Access(kind, _), _) => self.set_pattern_access(pat, *kind, authority, binding),
+            (Shape::Access(kind, _), _) => {
+                self.set_pattern_access(pat, *kind, authority, binding, suppress_mut_of_read)
+            }
             (_, Pat::Or(lhs, rhs)) => {
-                self.bind_pattern_accesses(*lhs, shape, authority, binding);
-                self.bind_pattern_accesses(*rhs, shape, authority, binding);
+                self.bind_pattern_accesses(*lhs, shape, authority, binding, suppress_mut_of_read);
+                self.bind_pattern_accesses(*rhs, shape, authority, binding, suppress_mut_of_read);
             }
             (Shape::Tuple(elems), Pat::Tuple(pats)) => {
                 let rest = pats
@@ -4726,7 +4799,13 @@ impl<'db> TyChecker<'db> {
                         _ => Some(idx),
                     };
                     if let Some(elem) = elem.and_then(|elem| elems.get(elem)) {
-                        self.bind_pattern_accesses(pat, elem, authority, binding);
+                        self.bind_pattern_accesses(
+                            pat,
+                            elem,
+                            authority,
+                            binding,
+                            suppress_mut_of_read,
+                        );
                     }
                 }
             }
@@ -4739,7 +4818,13 @@ impl<'db> TyChecker<'db> {
                 if self.pattern_variant(pat) == Some(*variant)
                     && let [payload_pat] = pats.as_slice()
                 {
-                    self.bind_pattern_accesses(*payload_pat, payload, authority, binding);
+                    self.bind_pattern_accesses(
+                        *payload_pat,
+                        payload,
+                        authority,
+                        binding,
+                        suppress_mut_of_read,
+                    );
                 }
             }
             // A value of an opaque shape is only passed on, never bound but
@@ -4791,6 +4876,7 @@ impl<'db> TyChecker<'db> {
         kind: BorrowKind,
         authority: bool,
         binding: AccessBinding,
+        suppress_mut_of_read: bool,
     ) {
         let Partial::Present(pat_data) = pat.data(self.db, self.body()) else {
             return;
@@ -4805,7 +4891,9 @@ impl<'db> TyChecker<'db> {
                 };
                 let ty = ty.fold_with(self.db, &mut self.table);
                 let marker = self.binding_marker(pat, *marker);
-                let Some(access) = self.binding_access_kind(pat, ty, marker, kind, binding) else {
+                let Some(access) =
+                    self.binding_access_kind(pat, ty, marker, kind, binding, suppress_mut_of_read)
+                else {
                     if kind == BorrowKind::Mut && marker == BindingMarker::Plain {
                         self.mutable_sources.insert(pat);
                     }
@@ -4824,17 +4912,23 @@ impl<'db> TyChecker<'db> {
             }
             Pat::Tuple(pats) | Pat::PathTuple(_, pats) => {
                 for pat in pats {
-                    self.set_pattern_access(*pat, kind, authority, binding);
+                    self.set_pattern_access(*pat, kind, authority, binding, suppress_mut_of_read);
                 }
             }
             Pat::Record(_, fields) => {
                 for field in fields {
-                    self.set_pattern_access(field.pat, kind, authority, binding);
+                    self.set_pattern_access(
+                        field.pat,
+                        kind,
+                        authority,
+                        binding,
+                        suppress_mut_of_read,
+                    );
                 }
             }
             Pat::Or(lhs, rhs) => {
-                self.set_pattern_access(*lhs, kind, authority, binding);
-                self.set_pattern_access(*rhs, kind, authority, binding);
+                self.set_pattern_access(*lhs, kind, authority, binding, suppress_mut_of_read);
+                self.set_pattern_access(*rhs, kind, authority, binding, suppress_mut_of_read);
             }
             Pat::WildCard | Pat::Rest | Pat::Lit(..) => {}
         }
@@ -4858,6 +4952,7 @@ impl<'db> TyChecker<'db> {
         marker: BindingMarker,
         kind: BorrowKind,
         binding: AccessBinding,
+        suppress_mut_of_read: bool,
     ) -> Option<BorrowKind> {
         let primary = || pat.span(self.body()).into();
         match (binding, marker) {
@@ -4882,6 +4977,7 @@ impl<'db> TyChecker<'db> {
             (AccessBinding::Named, _) => Some(kind),
             _ if ty.has_invalid(self.db) => Some(kind),
             (_, BindingMarker::Mut) if kind == BorrowKind::Mut => Some(kind),
+            (_, BindingMarker::Mut) if suppress_mut_of_read => Some(BorrowKind::Mut),
             (_, BindingMarker::Mut) => {
                 self.push_diag(BodyDiag::MutBindingOfRead {
                     primary: primary(),
@@ -4910,6 +5006,9 @@ impl<'db> TyChecker<'db> {
             }
             (_, BindingMarker::Plain) if self.ty_is_copy(ty) => None,
             (_, BindingMarker::Plain | BindingMarker::Var) if kind == BorrowKind::Mut => None,
+            (_, BindingMarker::Plain | BindingMarker::Var) if suppress_mut_of_read => {
+                Some(BorrowKind::Ref)
+            }
             (_, BindingMarker::Plain | BindingMarker::Var) => {
                 self.push_diag(BodyDiag::RefBindingRequired {
                     primary: primary(),
@@ -5067,6 +5166,7 @@ impl<'db> TyChecker<'db> {
             {
                 self.table.mark_diverging(var)
             }
+            _ if actual.is_never(self.db) && *expected.kind(self.db) == Kind::Star => Ok(()),
             _ => self.table.unify(actual, expected),
         };
         match unified {
@@ -5776,6 +5876,7 @@ mod typed_body_tables {
         pub(super) const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
         pub(super) value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
         pub(super) type_construct_lowerings: BTreeMap<ExprId, TypeConstructLowering<'db>>,
+        pub(super) diagnostic_callables: BTreeMap<ExprId, Callable<'db>>,
         pub(super) semantic_expr_lowering: BTreeMap<ExprId, SemanticExprLowering<'db>>,
         pub(super) record_init_lowering: SecondaryMap<ExprId, Option<RecordInitLowering<'db>>>,
         pub(super) closure_infos: SecondaryMap<ExprId, Option<ClosureInfo<'db>>>,
@@ -6998,6 +7099,14 @@ impl<'db> TypedBody<'db> {
                 method: callable, ..
             } => Some(callable),
         }
+    }
+
+    /// The selected callable for `expr` for diagnostics and hover, including
+    /// calls rejected from lowering. Executable consumers must use
+    /// [`Self::callable_expr`] or [`Self::semantic_expr_lowering`] instead.
+    pub fn diagnostic_callable_expr(&self, expr: ExprId) -> Option<&Callable<'db>> {
+        self.callable_expr(expr)
+            .or_else(|| self.tables.diagnostic_callables.get(&expr))
     }
 
     pub fn code_region_ref(
@@ -8585,6 +8694,7 @@ impl<'db> TypedBody<'db> {
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
             type_construct_lowerings: BTreeMap::new(),
+            diagnostic_callables: BTreeMap::new(),
             semantic_expr_lowering: BTreeMap::new(),
             record_init_lowering: SecondaryMap::new(),
             closure_infos: SecondaryMap::new(),
@@ -8980,7 +9090,7 @@ impl<'db> Visitor<'db> for TyCheckerFinalizer<'db> {
         // so a WF check would report every unsatisfied bound a second time —
         // the same reason direct-call callees are excluded above.
         if let Expr::MethodCall(..) = expr_data
-            && let Some(callable) = self.body.callable_expr(expr)
+            && let Some(callable) = self.body.diagnostic_callable_expr(expr)
         {
             let callable_ty = callable.ty(self.db);
             let span = ctxt.span().unwrap().into_method_call_expr().method_name();
@@ -9880,6 +9990,373 @@ fn target() -> u256 {
         assert_eq!(
             incomplete.smir_lowering_readiness(&db),
             SmirLoweringReadiness::IncompletePlan
+        );
+    }
+}
+
+#[cfg(test)]
+mod call_admission_tests {
+    use camino::Utf8PathBuf;
+
+    use crate::{
+        analysis::{
+            initialize_analysis_pass,
+            semantic::{
+                SemanticAccessAnalysisPass, collect_blocked_semantic_bodies,
+                identity_semantic_instance_key,
+            },
+        },
+        hir_def::ItemKind,
+        span::LazySpan,
+        test_db::{HirAnalysisTestDb, format_diagnostics},
+    };
+
+    use super::{BodyOwner, SmirLoweringIssue, SmirLoweringReadiness};
+
+    fn check_admission_case(
+        case: &str,
+        source: &str,
+        site: &str,
+        expect_valid: bool,
+        expect_diag_substring: Option<&str>,
+        expect_diagnostic_callable: bool,
+    ) {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(Utf8PathBuf::from(format!("{case}.fe")), source);
+        let (module, _) = db.top_mod(file);
+        let mut passes = initialize_analysis_pass();
+        passes.add_module_pass("SemanticAccess", Box::new(SemanticAccessAnalysisPass));
+        let diags = passes.run_on_module(&db, module);
+        let text = format_diagnostics(&db, &diags);
+        assert!(
+            !text.contains("error[16-0004]"),
+            "{case}: unexpected 16-0004 secondary access error:\n{text}"
+        );
+        let func = module
+            .all_items(&db)
+            .iter()
+            .find_map(|item| match item {
+                ItemKind::Func(func)
+                    if func
+                        .name(&db)
+                        .to_opt()
+                        .is_some_and(|name| name.data(&db) == "exercise") =>
+                {
+                    Some(*func)
+                }
+                _ => None,
+            })
+            .expect("exercise function");
+        let key = identity_semantic_instance_key(&db, BodyOwner::Func(func, None));
+        let typed = key.typed_body(&db);
+        let body = typed.body().expect("exercise body");
+        let start = source.find(site).expect("site in source");
+        let target_range = start..start + site.len();
+        let expr = body
+            .exprs(&db)
+            .keys()
+            .find(|e| {
+                e.span(body)
+                    .resolve(&db)
+                    .is_some_and(|span| std::ops::Range::<usize>::from(span.range) == target_range)
+            })
+            .unwrap_or_else(|| panic!("{case}: could not find expr for site `{site}`"));
+        let blocked = collect_blocked_semantic_bodies(&db, module);
+        let denied = blocked.iter().any(|b| {
+            b.instance.key(&db) == key
+                && b.causes
+                    .iter()
+                    .any(|cause| matches!(*cause, SmirLoweringIssue::InvalidExpr(id) if id == expr))
+        });
+        let has_plan = typed.semantic_expr_lowering(expr).is_some();
+        let has_callable = typed.callable_expr(expr).is_some();
+        let has_diag_callable = typed.diagnostic_callable_expr(expr).is_some();
+
+        if expect_valid {
+            assert!(
+                !text.contains("error[")
+                    && blocked.is_empty()
+                    && has_plan
+                    && has_callable
+                    && !denied,
+                "{case}: expected valid admitted call (plan={has_plan}, callable={has_callable}, denied={denied}):\n{text}"
+            );
+            assert_eq!(
+                typed.smir_lowering_readiness(&db),
+                SmirLoweringReadiness::Ready,
+                "{case}: expected Ready"
+            );
+        } else {
+            let error_count = text.matches("error[").count();
+            assert_eq!(
+                error_count, 1,
+                "{case}: expected exactly 1 error, got {error_count}:\n{text}"
+            );
+            if let Some(sub) = expect_diag_substring {
+                assert!(
+                    text.contains(sub),
+                    "{case}: expected `{sub}` in diagnostics:\n{text}"
+                );
+            }
+            assert!(
+                !has_plan && !has_callable && denied,
+                "{case}: rejected call must not keep lowering plan (plan={has_plan}, callable={has_callable}, denied={denied}):\n{text}"
+            );
+            assert_eq!(
+                has_diag_callable, expect_diagnostic_callable,
+                "{case}: diagnostic_callable_expr mismatch (got {has_diag_callable}):\n{text}"
+            );
+            assert_eq!(
+                typed.smir_lowering_readiness(&db),
+                SmirLoweringReadiness::BlockedByInvalidProgram,
+                "{case}: expected BlockedByInvalidProgram"
+            );
+        }
+    }
+
+    #[test]
+    fn rejected_calls_retain_diagnostics_without_lowering_plans() {
+        check_admission_case(
+            "direct_shared_receiver_rejected",
+            r#"
+struct Counter { n: u256 }
+impl Counter {
+    fn bump(mut self) { self.n += 1 }
+}
+fn exercise(_ r: Counter) {
+    r.bump()
+}
+"#,
+            "r.bump()",
+            false,
+            Some("`r` does not provide mutable access"),
+            true,
+        );
+        check_admission_case(
+            "direct_mut_receiver_admitted",
+            r#"
+struct Counter { n: u256 }
+impl Counter {
+    fn bump(mut self) { self.n += 1 }
+}
+fn exercise(_ r: mut Counter) {
+    r.bump()
+}
+"#,
+            "r.bump()",
+            true,
+            None,
+            true,
+        );
+        check_admission_case(
+            "ref_block_shared_receiver_rejected",
+            r#"
+struct Counter { n: u256 }
+impl Counter {
+    fn bump(mut self) { self.n += 1 }
+}
+fn exercise(_ w: Counter) {
+    { ref w }.bump()
+}
+"#,
+            "{ ref w }.bump()",
+            false,
+            Some("`w` does not provide mutable access"),
+            true,
+        );
+        check_admission_case(
+            "mut_block_receiver_admitted",
+            r#"
+struct Counter { n: u256 }
+impl Counter {
+    fn bump(mut self) { self.n += 1 }
+}
+fn exercise(_ w: mut Counter) {
+    { mut w }.bump()
+}
+"#,
+            "{ mut w }.bump()",
+            true,
+            None,
+            true,
+        );
+        check_admission_case(
+            "value_block_owned_receiver_admitted",
+            r#"
+struct Counter { n: u256 }
+impl Counter {
+    fn bump(mut self) -> u256 {
+        self.n += 1
+        self.n
+    }
+}
+fn exercise() -> u256 {
+    let c = Counter { n: 4 }
+    { c }.bump()
+}
+"#,
+            "{ c }.bump()",
+            true,
+            None,
+            true,
+        );
+        check_admission_case(
+            "maybe_mut_view_receiver_rejected",
+            r#"
+struct Cell { v: u256, y: u256 }
+impl Cell {
+    fn at(mut? self) -> mut? u256 { mut? self.v }
+}
+fn exercise(_ c: Cell) {
+    let x = mut c.at()
+    x = 1
+}
+"#,
+            "c.at()",
+            false,
+            Some("error[8-0066]"),
+            true,
+        );
+        check_admission_case(
+            "maybe_mut_mut_receiver_admitted",
+            r#"
+struct Cell { v: u256, y: u256 }
+impl Cell {
+    fn at(mut? self) -> mut? u256 { mut? self.v }
+}
+fn exercise(_ c: mut Cell) {
+    let x = mut c.at()
+    x = 1
+}
+"#,
+            "c.at()",
+            true,
+            None,
+            true,
+        );
+        check_admission_case(
+            "maybe_mut_view_block_rejected",
+            r#"
+struct Cell { v: u256, y: u256 }
+impl Cell {
+    fn both(mut? self) -> (mut? u256, mut? u256) { (mut? self.v, mut? self.y) }
+}
+fn exercise(_ c: Cell) {
+    let (mut x, y) = { c.both() }
+    x = y
+}
+"#,
+            "c.both()",
+            false,
+            Some("error[8-0066]"),
+            true,
+        );
+        check_admission_case(
+            "maybe_mut_mut_block_admitted",
+            r#"
+struct Cell { v: u256, y: u256 }
+impl Cell {
+    fn both(mut? self) -> (mut? u256, mut? u256) { (mut? self.v, mut? self.y) }
+}
+fn exercise(_ c: mut Cell) {
+    let (mut x, y) = { c.both() }
+    x = y
+}
+"#,
+            "c.both()",
+            true,
+            None,
+            true,
+        );
+        check_admission_case(
+            "missing_label_rejected",
+            r#"
+fn consume(label: u256) {}
+fn exercise() {
+    consume(1)
+}
+"#,
+            "consume(1)",
+            false,
+            Some("label"),
+            true,
+        );
+        check_admission_case(
+            "with_label_admitted",
+            r#"
+fn consume(label: u256) {}
+fn exercise() {
+    consume(label: 1)
+}
+"#,
+            "consume(label: 1)",
+            true,
+            None,
+            true,
+        );
+    }
+
+    #[test]
+    fn uninhabited_try_forwards_while_nested_never_rejects_structurally() {
+        let mut db = HirAnalysisTestDb::default();
+        let ok_file = db.new_stand_alone(
+            Utf8PathBuf::from("uninhabited_try_ok.fe"),
+            r#"
+use core::result::Result
+
+struct MyErr {}
+
+fn infallible() -> Result<!, u256> {
+    Result::Ok(7)
+}
+
+fn exercise() -> Result<MyErr, u256> {
+    let x = infallible()?
+    Result::Ok(x)
+}
+
+fn value_never(_ flag: bool) -> u256 {
+    let a: u256 = if flag { core::panic() } else { 1 }
+    if flag {
+        return core::panic()
+    }
+    a
+}
+"#,
+        );
+        let (ok_mod, _) = db.top_mod(ok_file);
+        let mut passes = initialize_analysis_pass();
+        passes.add_module_pass("SemanticAccess", Box::new(SemanticAccessAnalysisPass));
+        let ok_diags = passes.run_on_module(&db, ok_mod);
+        let ok_text = format_diagnostics(&db, &ok_diags);
+        drop(ok_diags);
+        assert!(
+            !ok_text.contains("error[") && collect_blocked_semantic_bodies(&db, ok_mod).is_empty(),
+            "expected uninhabited `?` and value-use `!` coercions to pass:\n{ok_text}"
+        );
+
+        let bad_file = db.new_stand_alone(
+            Utf8PathBuf::from("nested_never_bad.fe"),
+            r#"
+use core::result::Result
+
+struct MyErr {}
+
+fn infallible() -> Result<!, u256> {
+    Result::Ok(7)
+}
+
+fn bad_direct() -> Result<MyErr, u256> {
+    infallible()
+}
+"#,
+        );
+        let (bad_mod, _) = db.top_mod(bad_file);
+        let bad_diags = passes.run_on_module(&db, bad_mod);
+        let bad_text = format_diagnostics(&db, &bad_diags);
+        assert!(
+            bad_text.contains("error["),
+            "expected structural unification to reject Result<!, u256> as Result<MyErr, u256>:\n{bad_text}"
         );
     }
 }

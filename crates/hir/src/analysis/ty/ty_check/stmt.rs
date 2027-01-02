@@ -450,6 +450,7 @@ impl<'db> TyChecker<'db> {
         } else {
             self.plan_for_loop(stmt, base, false)
         };
+        let mut mut_rejected = false;
         if let Some(read) = &plan {
             let items: Vec<_> = self
                 .access_pats(*pat, &read.shape)
@@ -468,9 +469,16 @@ impl<'db> TyChecker<'db> {
             if let Some(mut_pat) = items
                 .iter()
                 .find_map(|&item| self.first_marked_binding(item, BindingMarker::Mut))
-                && self.open_loop_base(held, mut_pat)
             {
-                plan = self.plan_for_loop(stmt, base, true);
+                match self.open_loop_base(held, mut_pat) {
+                    super::MutPlaceStatus::Selected => {
+                        plan = self.plan_for_loop(stmt, base, true);
+                    }
+                    super::MutPlaceStatus::Rejected => {
+                        mut_rejected = true;
+                    }
+                    super::MutPlaceStatus::NotElevatable => {}
+                }
             }
         }
         match plan {
@@ -486,7 +494,13 @@ impl<'db> TyChecker<'db> {
                     });
                 }
                 let authority = self.expr_has_authority(base.0);
-                self.bind_pattern_accesses(*pat, &plan.shape, authority, AccessBinding::Result);
+                self.bind_pattern_accesses(
+                    *pat,
+                    &plan.shape,
+                    authority,
+                    AccessBinding::Result,
+                    mut_rejected,
+                );
                 let waits = plan
                     .calls
                     .iter()
@@ -523,32 +537,45 @@ impl<'db> TyChecker<'db> {
     /// `mut` result already is open, a `mut?` call's read result is asked
     /// for `mut`, and a place must be mutable. Any other read result or an
     /// owned value has no mutable place, which the item's binding reports.
-    fn open_loop_base(&mut self, base: ExprId, mut_pat: PatId) -> bool {
+    fn open_loop_base(&mut self, base: ExprId, mut_pat: PatId) -> super::MutPlaceStatus {
         let Some(prop) = self.env.typed_expr(base) else {
-            return false;
+            return super::MutPlaceStatus::NotElevatable;
         };
         match prop.shape {
-            Some(Shape::Access(BorrowKind::Mut, _)) => return true,
+            Some(Shape::Access(BorrowKind::Mut, _)) => return super::MutPlaceStatus::Selected,
             Some(Shape::Access(BorrowKind::Ref, _)) => {
-                return self.select_mut_place(base)
-                    && matches!(
-                        self.env.typed_expr(base).and_then(|prop| prop.shape),
-                        Some(Shape::Access(BorrowKind::Mut, _))
-                    );
+                return match self.select_mut_place(base) {
+                    super::MutPlaceStatus::Selected
+                        if matches!(
+                            self.env.typed_expr(base).and_then(|prop| prop.shape),
+                            Some(Shape::Access(BorrowKind::Mut, _))
+                        ) =>
+                    {
+                        super::MutPlaceStatus::Selected
+                    }
+                    super::MutPlaceStatus::Rejected => super::MutPlaceStatus::Rejected,
+                    _ => super::MutPlaceStatus::NotElevatable,
+                };
             }
-            Some(_) => return false,
+            Some(_) => return super::MutPlaceStatus::NotElevatable,
             None => {}
         }
-        let prop = if !prop.is_mut && self.select_mut_place(base) {
-            self.env.typed_expr(base).expect("selected place is typed")
+        let prop = if !prop.is_mut {
+            match self.select_mut_place(base) {
+                super::MutPlaceStatus::Selected => {
+                    self.env.typed_expr(base).expect("selected place is typed")
+                }
+                super::MutPlaceStatus::Rejected => return super::MutPlaceStatus::Rejected,
+                super::MutPlaceStatus::NotElevatable => prop,
+            }
         } else {
             prop
         };
         if prop.shape.is_some() {
-            return true;
+            return super::MutPlaceStatus::Selected;
         }
         if !self.env.is_place_expr(base) {
-            return false;
+            return super::MutPlaceStatus::NotElevatable;
         }
         if !prop.is_mut {
             self.report_cannot_borrow_mut(base, mut_pat.span(self.body()).into());
@@ -561,7 +588,7 @@ impl<'db> TyChecker<'db> {
             ..prop
         };
         self.env.type_expr(base, prop);
-        true
+        super::MutPlaceStatus::Selected
     }
 
     /// The protocol a loop over `expr`, of type `ty`, runs: the collection's
@@ -979,7 +1006,9 @@ impl<'db> TyChecker<'db> {
         let expected = self.normalize_ty(expected);
         let ret_ty_ok = !had_child_err
             && !returned_ty_norm.has_invalid(self.db)
-            && self.table.unify(returned_ty_norm, expected).is_ok();
+            && ((returned_ty_norm.is_never(self.db)
+                && *expected.kind(self.db) == crate::analysis::ty::ty_def::Kind::Star)
+                || self.table.unify(returned_ty_norm, expected).is_ok());
 
         if !had_child_err && !returned_ty_norm.has_invalid(self.db) && !ret_ty_ok {
             let func = self.env.func();

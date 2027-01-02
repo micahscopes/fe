@@ -153,6 +153,7 @@ pub(crate) struct TyCheckEnv<'db> {
     value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
     type_construct_lowerings: BTreeMap<ExprId, super::TypeConstructLowering<'db>>,
     callables: SecondaryMap<ExprId, Option<Callable<'db>>>,
+    diagnostic_callables: BTreeMap<ExprId, Callable<'db>>,
     semantic_expr_lowering: BTreeMap<ExprId, SemanticExprLowering<'db>>,
     record_init_lowering: SecondaryMap<ExprId, Option<super::RecordInitLowering<'db>>>,
     closure_infos: SecondaryMap<ExprId, Option<ClosureInfo<'db>>>,
@@ -352,6 +353,7 @@ impl<'db> TyCheckEnv<'db> {
             value_path_refs: SecondaryMap::new(),
             type_construct_lowerings: BTreeMap::new(),
             callables: SecondaryMap::new(),
+            diagnostic_callables: BTreeMap::new(),
             semantic_expr_lowering: BTreeMap::new(),
             record_init_lowering: SecondaryMap::new(),
             closure_infos: SecondaryMap::new(),
@@ -833,8 +835,12 @@ impl<'db> TyCheckEnv<'db> {
         if let Some(callable) = &mut self.callables[expr] {
             callable.set_mode(mode);
         }
-        if let Some(SemanticExprLowering::Call { callable }) =
-            self.semantic_expr_lowering.get_mut(&expr)
+        if let Some(callable) = self.diagnostic_callables.get_mut(&expr) {
+            callable.set_mode(mode);
+        }
+        if !self.rejected_exprs.contains(&expr)
+            && let Some(SemanticExprLowering::Call { callable }) =
+                self.semantic_expr_lowering.get_mut(&expr)
         {
             callable.set_mode(mode);
         }
@@ -1266,6 +1272,13 @@ impl<'db> TyCheckEnv<'db> {
 
     pub(super) fn reject_effect_call(&mut self, call: PendingEffectsTarget) {
         self.rejected_effect_calls.insert(call);
+        if let PendingEffectsTarget::Call(expr) = call {
+            self.reject_expr_for_lowering(expr);
+        }
+    }
+
+    pub(super) fn is_effect_call_rejected(&self, call: PendingEffectsTarget) -> bool {
+        self.rejected_effect_calls.contains(&call)
     }
 
     pub(super) fn call_effect_args_mut(
@@ -1635,6 +1648,28 @@ impl<'db> TyCheckEnv<'db> {
 
     pub(super) fn reject_expr_for_lowering(&mut self, expr: ExprId) {
         self.rejected_exprs.insert(expr);
+        if let Some(lowering) = self.semantic_expr_lowering.remove(&expr) {
+            let callable = match lowering {
+                SemanticExprLowering::Call { callable }
+                | SemanticExprLowering::CodeRegionIntrinsic { callable, .. }
+                | SemanticExprLowering::ConstIntrinsic { callable, .. }
+                | SemanticExprLowering::SumShape {
+                    method: callable, ..
+                } => callable,
+            };
+            self.diagnostic_callables.entry(expr).or_insert(callable);
+        }
+    }
+
+    pub(super) fn reject_call_for_lowering(&mut self, expr: ExprId, callable: Callable<'db>) {
+        self.rejected_exprs.insert(expr);
+        self.semantic_expr_lowering.remove(&expr);
+        self.callables[expr] = Some(callable.clone());
+        self.diagnostic_callables.insert(expr, callable);
+    }
+
+    pub(super) fn is_rejected_for_lowering(&self, expr: ExprId) -> bool {
+        self.rejected_exprs.contains(&expr)
     }
 
     pub(super) fn type_expr(&mut self, expr: ExprId, typed: ExprProp<'db>) {
@@ -1789,7 +1824,12 @@ impl<'db> TyCheckEnv<'db> {
         if let Some(callable) = &mut self.callables[expr] {
             *callable.effect_providers_mut() = providers.to_vec();
         }
-        if let Some(lowering) = self.semantic_expr_lowering.get_mut(&expr) {
+        if let Some(callable) = self.diagnostic_callables.get_mut(&expr) {
+            *callable.effect_providers_mut() = providers.to_vec();
+        }
+        if !self.rejected_exprs.contains(&expr)
+            && let Some(lowering) = self.semantic_expr_lowering.get_mut(&expr)
+        {
             *lowering.callable_mut().effect_providers_mut() = providers.to_vec();
         }
     }
@@ -1885,6 +1925,9 @@ impl<'db> TyCheckEnv<'db> {
         let signature = self.signature.fold_with(self.db, &mut prober);
         let pattern_store = self.pattern_store.fold_with(self.db, &mut prober);
 
+        self.diagnostic_callables
+            .values_mut()
+            .for_each(|callable| *callable = callable.clone().fold_with(self.db, &mut prober));
         self.semantic_expr_lowering
             .values_mut()
             .for_each(|lowering| *lowering = lowering.clone().fold_with(self.db, &mut prober));
@@ -1985,6 +2028,7 @@ impl<'db> TyCheckEnv<'db> {
             const_refs: self.const_refs,
             value_path_refs: self.value_path_refs,
             type_construct_lowerings: self.type_construct_lowerings,
+            diagnostic_callables: self.diagnostic_callables,
             semantic_expr_lowering: self.semantic_expr_lowering,
             record_init_lowering: self.record_init_lowering,
             closure_infos: self.closure_infos,

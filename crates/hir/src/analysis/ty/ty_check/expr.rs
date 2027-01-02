@@ -16,9 +16,9 @@ use crate::core::{
 use crate::span::{DynLazySpan, types::LazyTySpan};
 
 use super::{
-    BodyOwner, BodyPathSite, BuiltinOp, CodeRegionIntrinsicKind, ConstIntrinsicKind, ConstRef,
-    EffectArg, EffectArgTarget, PathUse, RecordLike, SemanticExprLowering, SumShapeOp, Typeable,
-    ValuePathRef,
+    BodyOwner, BodyPathSite, BuiltinOp, CallAdmission, CodeRegionIntrinsicKind, ConstIntrinsicKind,
+    ConstRef, EffectArg, EffectArgTarget, MutPlaceStatus, PathUse, RecordLike,
+    SemanticExprLowering, SumShapeOp, Typeable, ValuePathRef,
     effect_env::{FrameLookupResult, MatchedKeyedEntry},
     env::{
         BindingAccess, ClosureExpectation, EffectOrigin, EffectParamSite, ExprProp, LocalBinding,
@@ -91,7 +91,7 @@ use crate::analysis::ty::{
         WrittenPath, diag_from_invalid_cause, emit_invalid_ty_error, first_invalid_ty_cause,
         generic_arg_list_diags, written_path_diags,
     },
-    unify::UnificationTable,
+    unify::{UnificationError, UnificationTable},
 };
 use crate::analysis::{
     HirAnalysisDb, Spanned,
@@ -1237,8 +1237,17 @@ impl<'db> TyChecker<'db> {
         }
 
         if matches!(op, UnOp::Mut | UnOp::Ref) {
-            if *op == UnOp::Mut && self.select_mut_place(*lhs) {
-                prop = self.env.typed_expr(*lhs).expect("selected place is typed");
+            if *op == UnOp::Mut {
+                match self.select_mut_place(*lhs) {
+                    MutPlaceStatus::Selected => {
+                        prop = self.env.typed_expr(*lhs).expect("selected place is typed");
+                    }
+                    MutPlaceStatus::Rejected => {
+                        self.consume_access(*lhs);
+                        return ExprProp::invalid(self.db);
+                    }
+                    MutPlaceStatus::NotElevatable => {}
+                }
             }
             // A value of an opaque shape is passed on whole, at its mode:
             // `mut d.at()` calls the projection at `mut`.
@@ -1428,9 +1437,7 @@ impl<'db> TyChecker<'db> {
         let carries_exit = sum_kind(self.db, scope, ret) == Some(kind)
             && (kind == SumKind::Option
                 || self
-                    .table
-                    .unify(ty.generic_args(self.db)[0], ret.generic_args(self.db)[0])
-                    .is_ok());
+                    .can_forward_error(ty.generic_args(self.db)[0], ret.generic_args(self.db)[0]));
         if !carries_exit {
             if !ret.has_invalid(self.db) {
                 self.push_diag(BodyDiag::TryReturnMismatch {
@@ -1453,6 +1460,12 @@ impl<'db> TyChecker<'db> {
         }
         let args = ty.generic_args(self.db);
         ExprProp::new(args[kind.payload_arg()], true)
+    }
+
+    fn can_forward_error(&mut self, from: TyId<'db>, to: TyId<'db>) -> bool {
+        let from = from.fold_with(self.db, &mut self.table);
+        let from = self.normalize_ty(from);
+        from.is_never(self.db) || self.table.unify(from, to).is_ok()
     }
 
     fn check_cast(
@@ -2443,16 +2456,16 @@ impl<'db> TyChecker<'db> {
             );
         }
 
-        callable.check_args(self, expr, args, call_span.clone().args(), None, false);
+        let args_admission =
+            callable.check_args(self, expr, args, call_span.clone().args(), None, false);
 
         // The callee's bounds infer what its rows need, such as the
         // arguments of a function item passed for an `F: Fn(..)`.
         callable.process_constraints(self, expr, call_span.callee().into());
-        self.check_callable_effects(expr, &mut callable);
         // A trait-path call `Trait::method(literal, ..)` is typed as the method
         // form is.
         let literal = callable.trait_inst().map(|inst| inst.self_ty(self.db));
-        self.finish_literal_call(expr, callable, literal)
+        self.finalize_and_admit_call(expr, callable, args_admission, None, literal)
     }
 
     /// Checks a call `f(..)` of a callable value as the call `f.call(..)` of
@@ -2545,7 +2558,7 @@ impl<'db> TyChecker<'db> {
             return ExprProp::invalid(self.db);
         }
         self.env.record_value_call(expr);
-        callable.check_args(
+        let args_admission = callable.check_args(
             self,
             expr,
             args,
@@ -2554,8 +2567,7 @@ impl<'db> TyChecker<'db> {
             false,
         );
         callable.process_constraints(self, expr, call_span.callee().into());
-        self.check_callable_effects(expr, &mut callable);
-        self.finish_call(expr, callable)
+        self.finalize_and_admit_call(expr, callable, args_admission, None, None)
     }
 
     /// Whether a value of type `ty` has a field `name` that holds a callable
@@ -3157,7 +3169,7 @@ impl<'db> TyChecker<'db> {
         callable: &Callable<'db>,
         ret_ty: TyId<'db>,
         expr: ExprId,
-    ) {
+    ) -> bool {
         // A failure already in the declared return type is reported with the
         // callee's signature.
         let declared = callable
@@ -3165,7 +3177,7 @@ impl<'db> TyChecker<'db> {
             .ret_ty(self.db)
             .instantiate_identity();
         if declared.has_invalid(self.db) {
-            return;
+            return false;
         }
         let call: DynLazySpan<'db> = expr.span(self.body()).into();
         if let Some(cause) = first_invalid_ty_cause(self.db, ret_ty)
@@ -3176,7 +3188,9 @@ impl<'db> TyChecker<'db> {
                 call,
                 fault: Box::new(fault),
             });
+            return true;
         }
+        false
     }
 
     pub(super) fn report_instantiated_param_const_fault(
@@ -3254,7 +3268,7 @@ impl<'db> TyChecker<'db> {
         direct_callee: Option<ExprId>,
     ) -> ExprProp<'db> {
         let arg_expr = args[0].expr;
-        callable.check_args(
+        let args_admission = callable.check_args(
             self,
             expr,
             args,
@@ -3266,20 +3280,33 @@ impl<'db> TyChecker<'db> {
             self.env
                 .type_expr(callee, ExprProp::new(callable.ty(self.db), true));
         }
-        self.env
-            .register_code_region_intrinsic(expr, callable.clone(), arg_expr, kind);
+        if args_admission.is_admitted() && !self.env.is_rejected_for_lowering(expr) {
+            self.env
+                .register_code_region_intrinsic(expr, callable.clone(), arg_expr, kind);
+        } else {
+            self.env.reject_call_for_lowering(expr, callable.clone());
+        }
         ExprProp::new(TyId::u256(self.db), true)
     }
 
-    pub(super) fn check_callable_effects(&mut self, expr: ExprId, callable: &mut Callable<'db>) {
+    pub(super) fn check_callable_effects(
+        &mut self,
+        expr: ExprId,
+        callable: &mut Callable<'db>,
+    ) -> CallAdmission {
+        let target = PendingEffectsTarget::Call(expr);
         if !self.rows_awaiting_inference(callable).is_empty()
             || !self.resolve_call_effects(expr, callable, false)
         {
             let site = self.env.call_site();
-            self.env.register_pending_effects(PendingEffects {
-                target: PendingEffectsTarget::Call(expr),
-                site,
-            });
+            self.env
+                .register_pending_effects(PendingEffects { target, site });
+            return CallAdmission::Admitted;
+        }
+        if self.env.is_effect_call_rejected(target) {
+            CallAdmission::Rejected
+        } else {
+            CallAdmission::Admitted
         }
     }
 
@@ -5173,7 +5200,7 @@ impl<'db> TyChecker<'db> {
         }
 
         let literal_ty = receiver_prop.ty;
-        callable.check_args(
+        let args_admission = callable.check_args(
             self,
             expr,
             args,
@@ -5183,80 +5210,128 @@ impl<'db> TyChecker<'db> {
         );
 
         callable.process_constraints(self, expr, call_span.method_name().into());
-        self.check_callable_effects(expr, &mut callable);
-        self.finish_literal_call(expr, callable, either_way.then_some(literal_ty))
+        self.finalize_and_admit_call(
+            expr,
+            callable,
+            args_admission,
+            None,
+            either_way.then_some(literal_ty),
+        )
     }
 
-    /// Registers a checked call, as `finish_call` does. A result that is the same
-    /// whichever type the open literal `literal` takes is known now; the
-    /// projection keeps it consistent with the type chosen.
-    fn finish_literal_call(
+    /// Unified finalization and admission gate for direct calls, value calls,
+    /// method calls, deferred calls, and trait operator calls. A call whose
+    /// argument, mode, return, intrinsic, or effect checks fail retains its
+    /// recovery type and diagnostic callable metadata, and never acquires an
+    /// executable `SemanticExprLowering` plan.
+    pub(super) fn finalize_and_admit_call(
         &mut self,
         expr: ExprId,
-        callable: Callable<'db>,
+        mut callable: Callable<'db>,
+        mut admission: CallAdmission,
+        expected_ret_ty: Option<TyId<'db>>,
         literal: Option<TyId<'db>>,
     ) -> ExprProp<'db> {
+        let db = self.db;
+        let body = self.env.body();
+        let ret_ty = self.normalize_ty(callable.ret_ty(db));
+        if let Some(expr_ty) = expected_ret_ty {
+            let expr_ty_folded = expr_ty.fold_with(db, &mut self.table);
+            let unified = match expr_ty_folded.data(db) {
+                TyData::TyVar(var)
+                    if ret_ty.is_never(db)
+                        && var.kind == Kind::Star
+                        && matches!(var.sort, TyVarSort::General | TyVarSort::Diverging) =>
+                {
+                    self.table.mark_diverging(var)
+                }
+                _ if ret_ty.is_never(db) && *expr_ty_folded.kind(db) == Kind::Star => Ok(()),
+                _ => self.table.unify(expr_ty, ret_ty),
+            };
+            match unified {
+                Err(UnificationError::PendingDependency) => {
+                    self.env
+                        .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+                    self.env.reject_call_for_lowering(expr, callable);
+                    return ExprProp::invalid(db);
+                }
+                Ok(()) => {}
+                Err(UnificationError::TypeMismatch) => {
+                    self.push_diag(BodyDiag::TypeMismatch {
+                        span: expr.span(body).into(),
+                        expected: expr_ty,
+                        given: ret_ty,
+                    });
+                    self.env.reject_call_for_lowering(expr, callable);
+                    return ExprProp::invalid(db);
+                }
+                Err(UnificationError::OccursCheckFailed) => {
+                    let span = expr.span(body).into();
+                    self.push_diag(BodyDiag::InfiniteOccurrence(span));
+                    self.env.reject_call_for_lowering(expr, callable);
+                    return ExprProp::invalid(db);
+                }
+            }
+        }
+        admission = admission.and(self.check_callable_effects(expr, &mut callable));
+        admission = admission.and(self.check_drop_call(expr, callable.callable_def()));
+        // black_box returns its argument type. Diagnose known non-scalar
+        // arguments here, while the source call span is still available.
+        if let CallableDef::Func(func) = callable.callable_def()
+            && Some(func) == resolve_lib_func_path(db, self.env.scope(), "core::hint::black_box")
+            && (ret_ty.is_array(db)
+                || ret_ty.is_tuple(db)
+                || ret_ty.adt_ref(db).is_some()
+                || ret_ty.as_ptr(db).is_some())
+        {
+            self.push_diag(BodyDiag::BlackBoxNonScalar {
+                primary: expr.span(body).into(),
+                ty: ret_ty,
+            });
+            self.env.reject_call_for_lowering(expr, callable);
+            return ExprProp::invalid(db);
+        }
+        if self.report_instantiated_const_fault(&callable, ret_ty, expr) {
+            admission = CallAdmission::Rejected;
+        }
+        let shape = callable
+            .ret_shape(db)
+            .map(|shape| shape.map_tys(db, &mut |ty| self.normalize_ty(ty)));
         let known =
             literal.and_then(|literal| self.literal_result_known_either_way(&callable, literal));
-        let mut prop = self.finish_call(expr, callable);
+        if let Some(kind) = self.const_intrinsic_kind(callable.callable_def()) {
+            if !admission.is_admitted() || self.env.is_rejected_for_lowering(expr) {
+                self.env.reject_call_for_lowering(expr, callable);
+            } else if !self.check_and_register_const_intrinsic(expr, callable, kind) {
+                return ExprProp::invalid(db);
+            }
+        } else if admission.is_admitted() && !self.env.is_rejected_for_lowering(expr) {
+            self.env.register_semantic_call(expr, callable);
+        } else {
+            self.env.reject_call_for_lowering(expr, callable);
+        }
+        let mut prop = ExprProp {
+            is_mut: matches!(shape, None | Some(Shape::Access(BorrowKind::Mut, _))),
+            shape,
+            ..ExprProp::new(ret_ty, true)
+        };
         if let Some(known) = known
-            && !prop.ty.has_invalid(self.db)
+            && !prop.ty.has_invalid(db)
         {
             self.env.register_type_equality(super::env::TypeEquality {
                 actual: prop.ty,
                 expected: known,
-                span: expr.span(self.body()).into(),
+                span: expr.span(body).into(),
             });
             prop.ty = known;
         }
         prop
     }
 
-    /// Registers a checked call and types its result. A projection's result
-    /// is a place granted by the call's session; its shape says which parts
-    /// are accesses.
-    fn finish_call(&mut self, expr: ExprId, callable: Callable<'db>) -> ExprProp<'db> {
-        self.check_drop_call(expr, callable.callable_def());
-        let ret_ty = callable.ret_ty(self.db);
-        let ret_ty = self.normalize_ty(ret_ty);
-        // black_box returns its argument type. Diagnose known non-scalar
-        // arguments here, while the source call span is still available.
-        if let CallableDef::Func(func) = callable.callable_def()
-            && Some(func)
-                == resolve_lib_func_path(self.db, self.env.scope(), "core::hint::black_box")
-            && (ret_ty.is_array(self.db)
-                || ret_ty.is_tuple(self.db)
-                || ret_ty.adt_ref(self.db).is_some()
-                || ret_ty.as_ptr(self.db).is_some())
-        {
-            self.push_diag(BodyDiag::BlackBoxNonScalar {
-                primary: expr.span(self.body()).into(),
-                ty: ret_ty,
-            });
-            return ExprProp::invalid(self.db);
-        }
-        self.report_instantiated_const_fault(&callable, ret_ty, expr);
-        let shape = callable
-            .ret_shape(self.db)
-            .map(|shape| shape.map_tys(self.db, &mut |ty| self.normalize_ty(ty)));
-        if let Some(kind) = self.const_intrinsic_kind(callable.callable_def()) {
-            if !self.check_and_register_const_intrinsic(expr, callable, kind) {
-                return ExprProp::invalid(self.db);
-            }
-        } else {
-            self.env.register_semantic_call(expr, callable);
-        }
-        ExprProp {
-            is_mut: matches!(shape, None | Some(Shape::Access(BorrowKind::Mut, _))),
-            shape,
-            ..ExprProp::new(ret_ty, true)
-        }
-    }
-
     /// `Drop::drop` runs only where the compiler destroys a value.
-    fn check_drop_call(&mut self, expr: ExprId, callee: CallableDef<'db>) {
+    fn check_drop_call(&mut self, expr: ExprId, callee: CallableDef<'db>) -> CallAdmission {
         let CallableDef::Func(func) = callee else {
-            return;
+            return CallAdmission::Admitted;
         };
         let trait_ = func.containing_trait(self.db).or_else(|| {
             lower_impl_trait(self.db, func.containing_impl_trait(self.db)?)
@@ -5268,7 +5343,9 @@ impl<'db> TyChecker<'db> {
             self.push_diag(BodyDiag::DropCalledDirectly {
                 primary: expr.span(self.body()).into(),
             });
+            return CallAdmission::Rejected;
         }
+        CallAdmission::Admitted
     }
 
     fn try_check_dynamic_type_app(
@@ -5841,8 +5918,13 @@ impl<'db> TyChecker<'db> {
                         return ExprProp::invalid(self.db);
                     }
                     // A call reports a direct `Drop::drop` as it finishes.
-                    if !is_call_callee {
-                        self.check_drop_call(expr, callable.callable_def);
+                    if !is_call_callee
+                        && !self
+                            .check_drop_call(expr, callable.callable_def)
+                            .is_admitted()
+                    {
+                        self.env.reject_call_for_lowering(expr, callable);
+                        return ExprProp::invalid(self.db);
                     }
 
                     self.env
@@ -5963,8 +6045,13 @@ impl<'db> TyChecker<'db> {
                     }
 
                     let method_ty = callable.ty(self.db);
-                    if !is_call_callee {
-                        self.check_drop_call(expr, callable.callable_def());
+                    if !is_call_callee
+                        && !self
+                            .check_drop_call(expr, callable.callable_def())
+                            .is_admitted()
+                    {
+                        self.env.reject_call_for_lowering(expr, callable);
+                        return ExprProp::invalid(self.db);
                     }
                     self.env.register_callable(expr, callable);
                     self.env
@@ -6022,8 +6109,13 @@ impl<'db> TyChecker<'db> {
                     }
 
                     let func_ty = callable.ty(self.db);
-                    if !is_call_callee {
-                        self.check_drop_call(expr, callable.callable_def());
+                    if !is_call_callee
+                        && !self
+                            .check_drop_call(expr, callable.callable_def())
+                            .is_admitted()
+                    {
+                        self.env.reject_call_for_lowering(expr, callable);
+                        return ExprProp::invalid(self.db);
                     }
                     self.env.register_callable(expr, callable);
                     self.env
@@ -6845,9 +6937,14 @@ impl<'db> TyChecker<'db> {
         };
 
         let mut typed_lhs = self.check_expr_unknown(*lhs);
-        if self.select_mut_place(*lhs) {
-            typed_lhs = self.env.typed_expr(*lhs).expect("selected place is typed");
-        }
+        let mut_rejected = match self.select_mut_place(*lhs) {
+            MutPlaceStatus::Selected => {
+                typed_lhs = self.env.typed_expr(*lhs).expect("selected place is typed");
+                false
+            }
+            MutPlaceStatus::Rejected => true,
+            MutPlaceStatus::NotElevatable => false,
+        };
         // The target is a place, possibly a projection's result.
         self.consume_access(*lhs);
         // Assignment is an expected-type boundary: the value is checked
@@ -6859,7 +6956,9 @@ impl<'db> TyChecker<'db> {
             typed_lhs.ty,
         );
 
-        self.check_assign_lhs(*lhs, &typed_lhs);
+        if !mut_rejected {
+            self.check_assign_lhs(*lhs, &typed_lhs);
+        }
 
         ExprProp::new(TyId::unit(self.db), true)
     }
@@ -6872,10 +6971,18 @@ impl<'db> TyChecker<'db> {
         let unit = ExprProp::new(TyId::unit(self.db), true);
 
         let mut typed_lhs = self.check_expr_unknown(*lhs);
-        if self.select_mut_place(*lhs) {
-            typed_lhs = self.env.typed_expr(*lhs).expect("selected place is typed");
-        }
+        let mut_rejected = match self.select_mut_place(*lhs) {
+            MutPlaceStatus::Selected => {
+                typed_lhs = self.env.typed_expr(*lhs).expect("selected place is typed");
+                false
+            }
+            MutPlaceStatus::Rejected => true,
+            MutPlaceStatus::NotElevatable => false,
+        };
         self.consume_access(*lhs);
+        if mut_rejected {
+            return unit;
+        }
         let lhs_place_ty = typed_lhs.ty;
         if typed_lhs.ty.has_invalid(self.db) {
             return unit;
@@ -7231,18 +7338,7 @@ impl<'db> TyChecker<'db> {
             checked_inputs.push(self.normalize_ty(rhs_ty));
         }
         callable.set_checked_input_tys(checked_inputs);
-        self.check_callable_effects(expr, &mut callable);
-
-        let ret_ty = self.normalize_ty(callable.ret_ty(self.db));
-        let shape = callable
-            .ret_shape(self.db)
-            .map(|shape| shape.map_tys(self.db, &mut |ty| self.normalize_ty(ty)));
-        self.env.register_semantic_call(expr, callable);
-        ExprProp {
-            is_mut: matches!(shape, None | Some(Shape::Access(BorrowKind::Mut, _))),
-            shape,
-            ..ExprProp::new(ret_ty, true)
-        }
+        self.finalize_and_admit_call(expr, callable, CallAdmission::Admitted, None, None)
     }
 
     fn instantiated_ops_rhs_ty(
@@ -7297,6 +7393,9 @@ impl<'db> TyChecker<'db> {
         }
 
         if !typed_lhs.is_mut {
+            if typed_lhs.ty.has_invalid(self.db) {
+                return AssignLhsStatus::Immutable;
+            }
             let binding = self.find_base_binding(lhs);
             if self.report_write_to_capture(binding, lhs.span(self.body()).into()) {
                 return AssignLhsStatus::Immutable;
@@ -7447,7 +7546,22 @@ impl<'db> TyChecker<'db> {
         match expr_data {
             Expr::Field(lhs, ..) => self.find_base_binding(*lhs),
             Expr::Bin(lhs, _rhs, op) if *op == BinOp::Index => self.find_base_binding(*lhs),
-            Expr::Un(inner, UnOp::Deref) => self.find_base_binding(*inner),
+            Expr::Un(inner, UnOp::Deref | UnOp::Ref | UnOp::Mut | UnOp::MaybeMut) => {
+                self.find_base_binding(*inner)
+            }
+            Expr::Block(stmts, _)
+                if self
+                    .env
+                    .typed_expr(expr)
+                    .is_some_and(|prop| prop.shape.is_some()) =>
+            {
+                let Some(Partial::Present(Stmt::Expr(tail))) =
+                    stmts.last().map(|stmt| stmt.data(self.db, self.body()))
+                else {
+                    return None;
+                };
+                self.find_base_binding(*tail)
+            }
             Expr::Path(..) => self.env.typed_expr(expr)?.binding,
             _ => None,
         }
